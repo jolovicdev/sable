@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,7 +12,7 @@ use sable_providers::gog::Endpoints;
 use sable_providers::gog::api::{Build, GogApi};
 use sable_providers::gog::auth::{Credentials, GogAuth};
 use sable_providers::gog::cloud::{
-    self, CloudClient, RemoteFile, Resolution, SaveLocation, SyncState,
+    self, CloudClient, RemoteFile, Resolution, SaveLocation, SyncState, Synced,
 };
 use sable_providers::gog::depot::{Downloader, PauseHandle};
 use sable_providers::secrets::{MemoryStore, SecretStore};
@@ -27,6 +27,33 @@ fn zlib(data: &[u8]) -> Vec<u8> {
     let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     e.write_all(data).unwrap();
     e.finish().unwrap()
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+/// Matches a Galaxy-style save upload: a gzip body tagged with its own MD5 that
+/// inflates to the expected contents.
+struct GzipUpload(&'static [u8]);
+
+impl wiremock::Match for GzipUpload {
+    fn matches(&self, req: &Request) -> bool {
+        let mut data = Vec::new();
+        req.headers
+            .get("content-encoding")
+            .is_some_and(|v| v == "gzip")
+            && req
+                .headers
+                .get("etag")
+                .is_some_and(|v| v.as_bytes() == md5_hex(&req.body).as_bytes())
+            && flate2::read::GzDecoder::new(&req.body[..])
+                .read_to_end(&mut data)
+                .is_ok()
+            && data == self.0
+    }
 }
 
 fn cloud_client<'a>(endpoints: &'a Endpoints, client: &'a reqwest::Client) -> CloudClient<'a> {
@@ -448,28 +475,39 @@ async fn cloud_conflict_snapshots_before_overwriting_and_never_clobbers_unresolv
         path: resolved,
     }];
 
-    let base_hash = md5_hex(b"local progress 1");
     let remote = vec![
         RemoteFile {
             name: "saves/slot1.sav".into(),
-            md5: md5_hex(b"cloud progress 40"),
+            md5: "cloud-slot1-v40".into(),
             last_modified: None,
         },
         RemoteFile {
             name: "saves/settings.cfg".into(),
-            md5: md5_hex(b"vsync=1"),
+            md5: "cloud-settings".into(),
             last_modified: None,
         },
         RemoteFile {
             name: "saves/cloud_only.sav".into(),
-            md5: md5_hex(b"from another pc"),
+            md5: "cloud-other-pc".into(),
             last_modified: None,
         },
     ];
     let state = SyncState {
         files: BTreeMap::from([
-            ("saves/slot1.sav".to_string(), base_hash),
-            ("saves/settings.cfg".to_string(), md5_hex(b"vsync=1")),
+            (
+                "saves/slot1.sav".to_string(),
+                Synced {
+                    local: md5_hex(b"local progress 1"),
+                    remote: "cloud-slot1-v1".into(),
+                },
+            ),
+            (
+                "saves/settings.cfg".to_string(),
+                Synced {
+                    local: md5_hex(b"vsync=1"),
+                    remote: "cloud-settings".into(),
+                },
+            ),
         ]),
     };
     let local = cloud::scan_local(&locations).unwrap();
@@ -480,7 +518,11 @@ async fn cloud_conflict_snapshots_before_overwriting_and_never_clobbers_unresolv
 
     Mock::given(method("GET"))
         .and(path("/v1/4242/5555/saves/cloud_only.sav"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"from another pc".to_vec()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(gzip(b"from another pc")),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -490,7 +532,7 @@ async fn cloud_conflict_snapshots_before_overwriting_and_never_clobbers_unresolv
         .await;
     Mock::given(method("PUT"))
         .and(path("/v1/4242/5555/saves/new_local.sav"))
-        .and(header("etag", md5_hex(b"fresh").as_str()))
+        .and(GzipUpload(b"fresh"))
         .respond_with(ResponseTemplate::new(201))
         .expect(1)
         .mount(&server)
@@ -529,6 +571,7 @@ async fn cloud_conflict_snapshots_before_overwriting_and_never_clobbers_unresolv
     // Choosing the cloud copy snapshots the local save before replacing it.
     let conflict_only = cloud::SyncPlan {
         conflicts: plan.conflicts.clone(),
+        remote: plan.remote.clone(),
         ..Default::default()
     };
     let mut taken = Vec::new();
@@ -552,7 +595,10 @@ async fn cloud_conflict_snapshots_before_overwriting_and_never_clobbers_unresolv
     );
     assert_eq!(
         sync_state.files["saves/slot1.sav"],
-        md5_hex(b"cloud progress 40")
+        Synced {
+            local: md5_hex(b"cloud progress 40"),
+            remote: "cloud-slot1-v40".into(),
+        }
     );
 }
 
@@ -565,16 +611,88 @@ fn missing_save_location_downloads_instead_of_deleting_the_cloud_copy() {
     }];
     let remote = vec![RemoteFile {
         name: "saves/slot1.sav".into(),
-        md5: md5_hex(b"progress"),
+        md5: "cloud-v1".into(),
         last_modified: None,
     }];
     let mut state = SyncState {
-        files: BTreeMap::from([("saves/slot1.sav".to_string(), md5_hex(b"progress"))]),
+        files: BTreeMap::from([(
+            "saves/slot1.sav".to_string(),
+            Synced {
+                local: md5_hex(b"progress"),
+                remote: "cloud-v1".into(),
+            },
+        )]),
     };
     state.forget_missing_locations(&locations);
     let plan = cloud::plan(&cloud::scan_local(&locations).unwrap(), &remote, &state).unwrap();
     assert!(plan.delete_remote.is_empty(), "{plan:?}");
     assert_eq!(plan.download, ["saves/slot1.sav"]);
+}
+
+#[tokio::test]
+async fn identical_copies_are_recorded_so_later_edits_upload() {
+    let server = MockServer::start().await;
+    let (_d, root) = temp();
+    let saves = root.join("saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    std::fs::write(saves.join("slot1.sav"), b"progress 7").unwrap();
+    let locations = vec![SaveLocation {
+        name: "saves".into(),
+        path: saves.clone(),
+    }];
+    let remote = vec![RemoteFile {
+        name: "saves/slot1.sav".into(),
+        md5: "cloud-v7".into(),
+        last_modified: None,
+    }];
+    Mock::given(method("GET"))
+        .and(path("/v1/4242/5555/saves/slot1.sav"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(gzip(b"progress 7")),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/v1/4242/5555/saves/slot1.sav"))
+        .and(GzipUpload(b"progress 8"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let endpoints = Endpoints::all(&server.uri());
+    let client = reqwest::Client::new();
+    let cloud_client = cloud_client(&endpoints, &client);
+
+    let mut state = SyncState::default();
+    let plan = cloud::plan(&cloud::scan_local(&locations).unwrap(), &remote, &state).unwrap();
+    let unresolved = cloud::apply(
+        &cloud_client,
+        &locations,
+        &plan,
+        &BTreeMap::new(),
+        &mut state,
+        &mut || Ok(()),
+    )
+    .await
+    .unwrap();
+    assert!(unresolved.is_empty());
+
+    std::fs::write(saves.join("slot1.sav"), b"progress 8").unwrap();
+    let plan = cloud::plan(&cloud::scan_local(&locations).unwrap(), &remote, &state).unwrap();
+    assert_eq!(plan.upload, ["saves/slot1.sav"]);
+    assert!(plan.conflicts.is_empty());
+    cloud::apply(
+        &cloud_client,
+        &locations,
+        &plan,
+        &BTreeMap::new(),
+        &mut state,
+        &mut || Ok(()),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

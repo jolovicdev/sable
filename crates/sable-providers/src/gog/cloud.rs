@@ -1,6 +1,12 @@
 //! GOG Galaxy cloud saves: three-way sync with conflict protection.
+//!
+//! Galaxy stores save files gzip-compressed and reports the MD5 of the compressed
+//! object as the file hash, so local and cloud hashes are not comparable. The sync
+//! state records both sides' hashes from the last sync instead, and files present on
+//! both sides with no shared history are compared by content.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use reqwest::Method;
@@ -8,7 +14,7 @@ use sable_core::SableError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Endpoints, md5_file, md5_hex, send_bytes, send_json, send_ok};
+use super::{Endpoints, md5_file, md5_hex, network, send_json, send_ok};
 use crate::{json_arr, json_str};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,9 +52,18 @@ pub struct RemoteFile {
     pub last_modified: Option<String>,
 }
 
+/// Both sides of a file as of its last successful sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Synced {
+    /// MD5 of the local file contents.
+    pub local: String,
+    /// Hash the cloud reports for the stored object.
+    pub remote: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncState {
-    pub files: BTreeMap<String, String>,
+    pub files: BTreeMap<String, Synced>,
 }
 
 impl SyncState {
@@ -71,6 +86,10 @@ pub struct SyncPlan {
     pub delete_remote: Vec<String>,
     pub delete_local: Vec<String>,
     pub conflicts: Vec<String>,
+    /// Gone from both sides; only the sync state still lists them.
+    pub forget: Vec<String>,
+    /// Cloud hashes of the files to download or resolve.
+    pub remote: BTreeMap<String, String>,
 }
 
 impl SyncPlan {
@@ -81,6 +100,7 @@ impl SyncPlan {
             &self.delete_remote,
             &self.delete_local,
             &self.conflicts,
+            &self.forget,
         ]
         .into_iter()
         .all(Vec::is_empty)
@@ -116,6 +136,8 @@ pub fn scan_local(locations: &[SaveLocation]) -> Result<BTreeMap<String, Utf8Pat
 }
 
 /// Three-way comparison of local files, cloud files and the last sync state.
+/// Files on both sides without a shared sync record are conflicts until [`apply`]
+/// compares their contents.
 pub fn plan(
     local: &BTreeMap<String, Utf8PathBuf>,
     remote: &[RemoteFile],
@@ -135,16 +157,21 @@ pub fn plan(
     for name in names {
         let local_hash = local.get(name).map(|p| md5_file(p)).transpose()?;
         let remote_hash = remote.get(name).copied();
-        let base = state.files.get(name).map(String::as_str);
-        if local_hash.as_deref() == remote_hash {
-            continue;
-        }
-        match (local_hash.as_deref() != base, remote_hash != base) {
-            (true, false) if local_hash.is_some() => out.upload.push(name.into()),
-            (true, false) => out.delete_remote.push(name.into()),
-            (false, true) if remote_hash.is_some() => out.download.push(name.into()),
-            (false, true) => out.delete_local.push(name.into()),
-            _ => out.conflicts.push(name.into()),
+        let base = state.files.get(name);
+        let local_changed = local_hash.as_deref() != base.map(|b| b.local.as_str());
+        let remote_changed = remote_hash != base.map(|b| b.remote.as_str());
+        let list = match (local_changed, remote_changed) {
+            (false, false) => continue,
+            (true, false) if local_hash.is_some() => &mut out.upload,
+            (true, false) => &mut out.delete_remote,
+            (false, true) if remote_hash.is_some() => &mut out.download,
+            (false, true) => &mut out.delete_local,
+            (true, true) if local_hash.is_none() && remote_hash.is_none() => &mut out.forget,
+            (true, true) => &mut out.conflicts,
+        };
+        list.push(name.into());
+        if let Some(hash) = remote_hash {
+            out.remote.insert(name.into(), hash.into());
         }
     }
     Ok(out)
@@ -205,23 +232,42 @@ impl CloudClient<'_> {
             .collect())
     }
 
-    pub async fn upload(&self, name: &str, path: &Utf8Path) -> Result<(), SableError> {
-        let data = std::fs::read(path)?;
+    /// Stores `data` the way Galaxy does (gzip level 6, zero mtime) and returns the
+    /// hash the cloud will report for it.
+    pub async fn upload(&self, name: &str, data: &[u8]) -> Result<String, SableError> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+        gz.write_all(data)?;
+        let body = gz.finish()?;
+        let hash = md5_hex(&body);
         let req = self
             .req(Method::PUT, &format!("/{name}"))
-            .header("Etag", md5_hex(&data))
-            .body(data);
-        send_ok(req).await.map(drop)
+            .header("Etag", &hash)
+            .header("Content-Encoding", "gzip")
+            .body(body);
+        send_ok(req).await?;
+        Ok(hash)
     }
 
-    pub async fn download(&self, name: &str, path: &Utf8Path) -> Result<(), SableError> {
-        let data = send_bytes(self.req(Method::GET, &format!("/{name}"))).await?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    /// The decompressed contents of a cloud file.
+    pub async fn fetch(&self, name: &str) -> Result<Vec<u8>, SableError> {
+        let resp = send_ok(
+            self.req(Method::GET, &format!("/{name}"))
+                .header("Accept-Encoding", "gzip"),
+        )
+        .await?;
+        let gzip = resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        let body = resp.bytes().await.map_err(network)?;
+        if !gzip {
+            return Ok(body.to_vec());
         }
-        let tmp = Utf8PathBuf::from(format!("{path}.sable-download"));
-        std::fs::write(&tmp, &data)?;
-        Ok(std::fs::rename(&tmp, path)?)
+        let mut data = Vec::new();
+        flate2::read::MultiGzDecoder::new(&body[..])
+            .read_to_end(&mut data)
+            .map_err(|e| SableError::invalid(format!("cloud copy of {name} is corrupt: {e}")))?;
+        Ok(data)
     }
 
     pub async fn delete(&self, name: &str) -> Result<(), SableError> {
@@ -242,7 +288,17 @@ fn local_path(locations: &[SaveLocation], name: &str) -> Option<Utf8PathBuf> {
     contained.then(|| location.path.join(rel))
 }
 
-/// Applies a plan. Unresolved conflicts are returned untouched.
+fn write_atomic(path: &Utf8Path, data: &[u8]) -> Result<(), SableError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = Utf8PathBuf::from(format!("{path}.sable-download"));
+    std::fs::write(&tmp, data)?;
+    Ok(std::fs::rename(&tmp, path)?)
+}
+
+/// Applies a plan. Conflicts whose two copies turn out identical are recorded as
+/// synced; the remaining unresolved conflicts are returned untouched.
 pub async fn apply(
     cloud: &CloudClient<'_>,
     locations: &[SaveLocation],
@@ -251,31 +307,66 @@ pub async fn apply(
     state: &mut SyncState,
     before_overwrite: &mut (dyn FnMut() -> Result<(), SableError> + Send),
 ) -> Result<Vec<String>, SableError> {
+    let resolve = |n: &str| {
+        local_path(locations, n)
+            .ok_or_else(|| SableError::invalid(format!("unknown save location for {n}")))
+    };
+    let remote_hash = |n: &str| {
+        plan.remote
+            .get(n)
+            .cloned()
+            .ok_or_else(|| SableError::invalid(format!("{n} is not in the cloud")))
+    };
     let (mut uploads, mut downloads, mut unresolved) =
         (plan.upload.clone(), plan.download.clone(), Vec::new());
     for name in &plan.conflicts {
         match resolutions.get(name) {
             Some(Resolution::KeepLocal) => uploads.push(name.clone()),
             Some(Resolution::KeepCloud) => downloads.push(name.clone()),
-            None => unresolved.push(name.clone()),
+            None => {
+                let local = resolve(name)?;
+                if local.is_file()
+                    && plan.remote.contains_key(name)
+                    && std::fs::read(&local)? == cloud.fetch(name).await?
+                {
+                    state.files.insert(
+                        name.clone(),
+                        Synced {
+                            local: md5_file(&local)?,
+                            remote: remote_hash(name)?,
+                        },
+                    );
+                } else {
+                    unresolved.push(name.clone());
+                }
+            }
         }
     }
     if !downloads.is_empty() || !plan.delete_local.is_empty() {
         before_overwrite()?;
     }
-    let resolve = |n: &str| {
-        local_path(locations, n)
-            .ok_or_else(|| SableError::invalid(format!("unknown save location for {n}")))
-    };
     for name in &uploads {
-        let path = resolve(name)?;
-        cloud.upload(name, &path).await?;
-        state.files.insert(name.clone(), md5_file(&path)?);
+        let data = std::fs::read(resolve(name)?)?;
+        let remote = cloud.upload(name, &data).await?;
+        state.files.insert(
+            name.clone(),
+            Synced {
+                local: md5_hex(&data),
+                remote,
+            },
+        );
     }
     for name in &downloads {
         let path = resolve(name)?;
-        cloud.download(name, &path).await?;
-        state.files.insert(name.clone(), md5_file(&path)?);
+        let data = cloud.fetch(name).await?;
+        write_atomic(&path, &data)?;
+        state.files.insert(
+            name.clone(),
+            Synced {
+                local: md5_hex(&data),
+                remote: remote_hash(name)?,
+            },
+        );
     }
     for name in &plan.delete_remote {
         cloud.delete(name).await?;
@@ -287,6 +378,9 @@ pub async fn apply(
         {
             std::fs::remove_file(path)?;
         }
+        state.files.remove(name);
+    }
+    for name in &plan.forget {
         state.files.remove(name);
     }
     Ok(unresolved)
