@@ -639,6 +639,36 @@ async fn concurrent_downloads_of_one_url_both_get_the_whole_file() {
 }
 
 #[tokio::test]
+async fn moving_a_download_into_the_game_leaves_the_cache_intact() {
+    let server = MockServer::start().await;
+    let original = b"[video]\nwidth=640\n".to_vec();
+    Mock::given(method("GET"))
+        .and(path("/game.cfg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(original.clone()))
+        .mount(&server)
+        .await;
+    let plan = sable_installer::native::parse(&format!(
+        "name = 'Config'\nrunner = 'linux-native'\n\
+         [[files]]\nid = 'cfg'\nurl = '{}/game.cfg'\n\
+         [[steps]]\naction = 'move'\nsrc = '$cfg'\ndst = '$GAMEDIR/game.cfg'\n",
+        server.uri()
+    ))
+    .unwrap();
+    let env = Env::new();
+    let target = env.library.join("config");
+    exec::execute(&plan, &env.ctx(&target), &TestHost::default())
+        .await
+        .unwrap();
+    std::fs::write(target.join("game.cfg"), b"[video]\nwidth=1920\n").unwrap();
+    let (blob, sha) = env
+        .cache
+        .lookup(&format!("{}/game.cfg", server.uri()))
+        .unwrap();
+    assert_eq!(std::fs::read(&blob).unwrap(), original);
+    assert_eq!(DownloadCache::hash_file(&blob).unwrap(), sha);
+}
+
+#[tokio::test]
 async fn gog_linux_installer_payload_is_extracted() {
     let env = Env::new();
     let mut sh = b"#!/bin/sh\n# makeself stub\nexit 0\n".to_vec();

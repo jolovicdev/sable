@@ -460,7 +460,11 @@ async fn run_steps(
                     dst = dst.join(src.file_name().unwrap_or("file"));
                 }
                 ensure_parent(&dst)?;
-                if std::fs::rename(&src, &dst).is_err() {
+                // Fetched files are hard links to the download cache; renaming one into
+                // the game would let the game's writes change the cached blob.
+                let linked = std::fs::symlink_metadata(&src)
+                    .is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(&m) > 1);
+                if linked || std::fs::rename(&src, &dst).is_err() {
                     staging::merge_tree(&src, &dst).map_err(fe)?;
                     if src.is_dir() {
                         std::fs::remove_dir_all(&src)?;
