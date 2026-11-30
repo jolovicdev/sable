@@ -132,6 +132,8 @@ pub async fn report(daemon: &Daemon, game_ref: &str) -> Result<String, SableErro
             let _ = writeln!(out, "  {}: {}\n    {}", h.title, h.advice, h.evidence);
         }
     }
+    let mut config = serde_json::to_value(&config).map_err(SableError::internal)?;
+    diagnostics::redact_json(&mut config);
     let _ = writeln!(
         out,
         "\nResolved configuration\n{}",

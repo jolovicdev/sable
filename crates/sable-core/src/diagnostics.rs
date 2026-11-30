@@ -164,6 +164,11 @@ fn replace_word(line: &str, word: &str, with: &str) -> String {
     out
 }
 
+fn is_secret_key(key: &str) -> bool {
+    let key = key.trim_start_matches('-').to_ascii_lowercase();
+    SECRET_KEYS.split(' ').any(|s| key.contains(s))
+}
+
 fn redact_assignments(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     for prefix in ["authorization:", "bearer "] {
@@ -171,17 +176,40 @@ fn redact_assignments(line: &str) -> String {
             return format!("{}<redacted>", &line[..pos + prefix.len()]);
         }
     }
-    let is_secret = |k: &str| {
-        let k = k.trim_start_matches('-').to_ascii_lowercase();
-        SECRET_KEYS.split(' ').any(|s| k.contains(s))
-    };
     line.split(' ')
         .map(|tok| match tok.split_once('=') {
-            Some((k, v)) if !v.is_empty() && is_secret(k) => format!("{k}=<redacted>"),
+            Some((k, v)) if !v.is_empty() && is_secret_key(k) => format!("{k}=<redacted>"),
             _ => tok.to_string(),
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Replaces every string under a secret-looking key, at any depth. Structured data
+/// needs this before it is printed: pretty-printed JSON puts a key and its value on
+/// different lines, out of reach of the line-based [`redact`].
+pub fn redact_json(value: &mut serde_json::Value) {
+    fn hide(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(s) => *s = "<redacted>".into(),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(hide),
+            serde_json::Value::Object(map) => map.values_mut().for_each(hide),
+            _ => {}
+        }
+    }
+    match value {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_json),
+        serde_json::Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                if is_secret_key(key) {
+                    hide(value);
+                } else {
+                    redact_json(value);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -224,5 +252,29 @@ mod tests {
         ] {
             assert!(red.contains(kept), "missing {kept} in {red}");
         }
+    }
+
+    #[test]
+    fn json_redaction_hides_values_under_secret_keys() {
+        let mut config = serde_json::json!({
+            "env": {
+                "GOG_TOKEN": {"value": "abc123", "source": "game"},
+                "DXVK_HUD": {"value": "fps", "source": "game"}
+            },
+            "args": ["--windowed"],
+            "credentials": ["a", {"nested": "b"}]
+        });
+        redact_json(&mut config);
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "env": {
+                    "GOG_TOKEN": {"value": "<redacted>", "source": "<redacted>"},
+                    "DXVK_HUD": {"value": "fps", "source": "game"}
+                },
+                "args": ["--windowed"],
+                "credentials": ["<redacted>", {"nested": "<redacted>"}]
+            })
+        );
     }
 }
