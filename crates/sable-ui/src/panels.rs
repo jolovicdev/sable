@@ -181,7 +181,7 @@ fn sync_text_fields(s: &mut InspectorState) {
         .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default();
-    s.save_paths = s.patch.save_paths.clone().unwrap_or_default().join("\n");
+    s.save_paths = inspector::save_paths_line(s.patch.save_paths.as_deref().unwrap_or_default());
     let cmd = |h: &Option<sable_core::config::HookCommand>| {
         h.as_ref().map_or_else(String::new, inspector::hook_line)
     };

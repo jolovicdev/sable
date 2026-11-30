@@ -430,12 +430,12 @@ fn tab_saves<'a>(app: &'a App, r: &ResolvedConfig) -> Element<'a, InspectorMsg> 
         input_field(
             "Save locations",
             (r.save_paths.source, "save_paths"),
-            "$GAMEDIR/saves",
+            "$GAMEDIR/saves; $PREFIX/drive_c/…",
             &s.save_paths,
             IF::SavePaths,
-            Edit(inspector::Edit::SavePaths(
-                s.save_paths.lines().map(str::to_string).collect(),
-            )),
+            Edit(inspector::Edit::SavePaths(inspector::split_save_paths(
+                &s.save_paths
+            ))),
         ),
         hairline(),
         heading("Snapshots"),

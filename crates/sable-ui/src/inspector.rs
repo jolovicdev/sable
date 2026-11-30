@@ -80,6 +80,16 @@ pub enum Edit {
     PostExit(String),
 }
 
+/// Save paths as one line for a single-line input, separated by semicolons.
+pub fn save_paths_line(paths: &[String]) -> String {
+    paths.join("; ")
+}
+
+/// The paths in a line written by [`save_paths_line`] or typed by the user.
+pub fn split_save_paths(line: &str) -> Vec<String> {
+    line.split(';').map(str::to_string).collect()
+}
+
 /// A hook as one editable line: the program and its arguments, each quoted when it
 /// needs to be, so the line splits back into the same words.
 pub fn hook_line(hook: &HookCommand) -> String {
@@ -267,6 +277,21 @@ mod tests {
         assert_eq!(r.save_paths.value.unwrap(), ["$GAMEDIR/saves"]);
         assert!(game.clear("env.DXVK_HUD"));
         assert_eq!(resolve(&game).env["DXVK_HUD"].source, ConfigSource::Global);
+    }
+
+    #[test]
+    fn several_save_paths_fit_one_line() {
+        let paths = vec![
+            "$GAMEDIR/saves".to_string(),
+            "$PREFIX/drive_c/users/steamuser/Saved Games/Game".to_string(),
+        ];
+        let mut game = ConfigPatch::default();
+        let mut line = save_paths_line(&paths);
+        line.push_str("; $HOME/.config/game ;");
+        apply(&mut game, Edit::SavePaths(split_save_paths(&line)));
+        let mut expected = paths;
+        expected.push("$HOME/.config/game".into());
+        assert_eq!(game.save_paths, Some(expected));
     }
 
     #[test]
