@@ -64,6 +64,10 @@ impl Outbox {
         };
         let ok = std::io::Write::write_all(stream, &bytes).is_ok();
         if !ok {
+            // A timed-out write may have left half a frame on the wire. Closing the
+            // connection, rather than only forgetting it, lets the daemon see the end
+            // of the stream and reconnect for a fresh Hello.
+            let _ = stream.shutdown(std::net::Shutdown::Both);
             *slot = None;
         }
         ok

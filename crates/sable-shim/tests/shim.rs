@@ -164,3 +164,32 @@ fn stop_before_start_never_launches_the_game() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(!marker.exists(), "the game started after a Stop");
 }
+
+/// A daemon that stops reading for longer than the shim's write timeout loses that
+/// connection, and can reconnect and follow the session to its end.
+#[test]
+fn a_stalled_daemon_can_reconnect() {
+    let mut shim = Shim::spawn();
+    shim.start("yes 'a log line' | head -n 3000000; sleep 30", false);
+    std::thread::sleep(Duration::from_secs(7));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the stalled connection was never closed"
+        );
+        match frame::read_message::<ShimToDaemon>(&mut shim.stream) {
+            Ok(Some(_)) => {}
+            Err(sable_ipc::FrameError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    shim.stream = connect(&shim.root.join("c.sock"));
+    shim.send(&DaemonToShim::Stop { grace_ms: 500 });
+    let exit = shim.pump(Duration::from_secs(10));
+    assert!(exit.is_some_and(|e| e.stopped_by_request));
+}
