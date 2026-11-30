@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use camino::Utf8PathBuf;
 use common::Env;
-use sable_core::records::SessionKind;
+use sable_core::records::{SessionKind, SnapshotTrigger};
 use sable_core::{ConfigPatch, SableError, SessionId, SessionState, WineTool};
 use sable_ipc::client::Client;
 use sable_ipc::client::ClientError;
@@ -413,5 +413,61 @@ async fn installer_uses_configured_runtime_and_respects_prefix_lock() {
         std::fs::read_to_string(prefix.join("ran.log"))
             .unwrap()
             .contains("alt-wine")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn re_attached_session_snapshots_prefix_saves_after_exit() {
+    let mut env = Env::new();
+    fake_wine(&env.root);
+    env.start_daemon();
+    let client = env.client().await;
+    let prefix = Utf8PathBuf::from_path_buf(env.root.join("prefix")).unwrap();
+    std::fs::create_dir_all(prefix.join("drive_c/saves")).unwrap();
+    std::fs::write(prefix.join("drive_c/saves/slot1.sav"), b"progress").unwrap();
+    let slug = add_wine_game(&client, "Saver", &prefix, "2").await;
+    client
+        .ack(Request::SetConfig {
+            scope: ConfigScopeRef::Game(slug.clone()),
+            patch: ConfigPatch {
+                prefix_path: Some(prefix.clone()),
+                graceful_drain_ms: Some(500),
+                save_paths: Some(vec!["$PREFIX/drive_c/saves".into()]),
+                ..ConfigPatch::default()
+            },
+        })
+        .await
+        .unwrap();
+    let info = client.launch(slug.clone(), None).await.unwrap();
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    env.kill_daemon();
+    env.start_daemon();
+    let client = env.client().await;
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while client
+            .status()
+            .await
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.id == info.id)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("session never completed");
+    let detail = client.get_game(slug).await.unwrap();
+    let session = env.db().session(info.id).await;
+    assert!(
+        detail
+            .snapshots
+            .iter()
+            .any(|s| s.trigger == SnapshotTrigger::PostExit),
+        "{:?}\n{}",
+        detail.snapshots,
+        std::fs::read_to_string(&session.log_path).unwrap_or_default()
     );
 }

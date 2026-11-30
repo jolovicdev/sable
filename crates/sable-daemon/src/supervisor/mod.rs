@@ -750,7 +750,16 @@ pub async fn reconcile(daemon: &Arc<Daemon>) -> Result<(), SableError> {
         let Some(game) = daemon.db.read(move |c| games::get(c, gid)).await? else {
             continue;
         };
-        let live = LiveSession::new(&session, game, None);
+        let sid = session.id;
+        let leases = daemon
+            .db
+            .read(move |c| sable_db::repo::leases::list_for_session(c, sid))
+            .await?;
+        let prefix = leases
+            .iter()
+            .filter(|l| l.kind == sable_core::records::LeaseKind::PrefixLock)
+            .find_map(|l| l.payload["prefix"].as_str().map(Utf8PathBuf::from));
+        let live = LiveSession::new(&session, game, prefix);
         lock(&daemon.sessions).insert(session.id, live.clone());
         if let Some(tid) = session.target_id {
             let target = daemon.db.read(move |c| targets::get(c, tid)).await?;
@@ -777,14 +786,9 @@ pub async fn reconcile(daemon: &Arc<Daemon>) -> Result<(), SableError> {
         };
         if let Some((stream, shim)) = reattach {
             tracing::info!(session = %session.id, "re-attached to running session");
-            let sid = session.id;
-            for lease in daemon
-                .db
-                .read(move |c| sable_db::repo::leases::list_for_session(c, sid))
-                .await?
-            {
+            for lease in &leases {
                 if lease.kind == sable_core::records::LeaseKind::PrefixLock {
-                    crate::runners::reclaim(daemon, sid, &lease);
+                    crate::runners::reclaim(daemon, sid, lease);
                 }
             }
             lock(&live.runtime).shim = Some(shim.clone());
