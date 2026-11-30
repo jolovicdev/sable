@@ -70,6 +70,50 @@ impl Env {
 
     pub fn start_daemon(&mut self) {
         let mut cmd = Command::new(bin("sabled"));
+        self.configure(&mut cmd);
+        self.daemon = Some(cmd.spawn().unwrap());
+    }
+
+    /// Starts `sabled` the way systemd socket activation does: the listening socket
+    /// arrives as fd 3, announced by LISTEN_PID and LISTEN_FDS. The returned listener
+    /// is the activation side's copy and must stay alive.
+    pub fn start_daemon_activated(&mut self) -> std::os::unix::net::UnixListener {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        std::fs::create_dir_all(self.socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&self.socket).unwrap();
+        let fd = listener.as_raw_fd();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "LISTEN_PID=$$ LISTEN_FDS=1 exec \"$0\"",
+            bin("sabled").as_str(),
+        ]);
+        self.configure(&mut cmd);
+        // SAFETY: dup2 and fcntl are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                let rc = if fd == 3 {
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(fd, 3)
+                };
+                if rc < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        self.daemon = Some(cmd.spawn().unwrap());
+        listener
+    }
+
+    pub fn wait_daemon(&mut self) -> std::process::ExitStatus {
+        self.daemon.take().unwrap().wait().unwrap()
+    }
+
+    fn configure(&self, cmd: &mut Command) {
         for (var, dir) in [
             ("HOME", "home"),
             ("XDG_CONFIG_HOME", "config"),
@@ -92,7 +136,6 @@ impl Env {
             .env("SABLE_LOG", "warn")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        self.daemon = Some(cmd.spawn().unwrap());
     }
 
     pub fn kill_daemon(&mut self) {

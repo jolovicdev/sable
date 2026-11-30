@@ -273,3 +273,48 @@ async fn log_flood_keeps_daemon_bounded_and_responsive() {
     let flood_lines = log.lines().filter(|l| l.starts_with("fixme:")).count();
     assert_eq!(flood_lines, 200_000);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn socket_activation_stays_out_of_games_and_survives_shutdown() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let mut env = Env::new();
+    let listener = env.start_daemon_activated();
+    let socket_inode = std::fs::metadata(&env.socket).unwrap().ino();
+    let client = env.client().await;
+    let root = Utf8PathBuf::from_path_buf(env.root.clone()).unwrap();
+    let probe = root.join("probe.sh");
+    let report = root.join("probe.txt");
+    std::fs::write(
+        &probe,
+        format!("#!/bin/sh\n{{ env; ls -l /proc/$$/fd; }} > {report}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let slug = add_game(&client, "Probe", probe, &[]).await;
+    let (_, trace) = launch_and_trace(&client, &slug, Duration::from_secs(20)).await;
+    assert_eq!(trace.last().unwrap().0, SessionState::Exited, "{trace:?}");
+
+    let seen = std::fs::read_to_string(&report).unwrap();
+    assert!(!seen.contains("LISTEN_"), "{seen}");
+    // The listening socket and anything accepted from it share one inode.
+    let listener_inode = std::fs::metadata(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        std::os::fd::AsRawFd::as_raw_fd(&listener)
+    ))
+    .unwrap()
+    .ino();
+    assert!(
+        !seen.contains(&format!("socket:[{listener_inode}]")),
+        "{seen}"
+    );
+
+    client.ack(Request::Shutdown).await.unwrap();
+    assert!(env.wait_daemon().success());
+    assert_eq!(
+        std::fs::metadata(&env.socket).unwrap().ino(),
+        socket_inode,
+        "the socket file systemd created must outlive the daemon"
+    );
+}

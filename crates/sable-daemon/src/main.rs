@@ -69,10 +69,29 @@ async fn select_backend() -> Backend {
     Backend::Subreaper
 }
 
-fn activated_listener() -> Option<std::os::unix::net::UnixListener> {
-    let pid: u32 = env_opt("LISTEN_PID")?.parse().ok()?;
-    let fds: u32 = env_opt("LISTEN_FDS")?.parse().ok()?;
+/// Takes the listening socket passed by systemd socket activation, if any. Must run
+/// before any other thread exists: it removes the activation variables from the
+/// environment, which every game would otherwise inherit.
+fn take_activated_listener() -> Option<std::os::unix::net::UnixListener> {
+    let (pid, fds) = (env_opt("LISTEN_PID"), env_opt("LISTEN_FDS"));
+    for var in [
+        "LISTEN_PID",
+        "LISTEN_FDS",
+        "LISTEN_FDNAMES",
+        "LISTEN_PIDFDID",
+    ] {
+        // SAFETY: main calls this before starting the runtime or any other thread.
+        unsafe { std::env::remove_var(var) };
+    }
+    let pid: u32 = pid?.parse().ok()?;
+    let fds: u32 = fds?.parse().ok()?;
     if pid != std::process::id() || fds < 1 {
+        return None;
+    }
+    // Passed descriptors are not close-on-exec, so without this every game would
+    // hold the daemon's listening socket.
+    // SAFETY: fd 3 is the first descriptor systemd passed; fcntl only changes its flags.
+    if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
         return None;
     }
     // SAFETY: systemd transfers ownership of listening socket fd 3.
@@ -81,9 +100,17 @@ fn activated_listener() -> Option<std::os::unix::net::UnixListener> {
     Some(listener)
 }
 
-async fn bind(paths: &Paths) -> Result<UnixListener, SableError> {
-    if let Some(listener) = activated_listener() {
-        return UnixListener::from_std(listener).map_err(SableError::io);
+/// Returns the listener and whether this process created the socket file (and so
+/// removes it on shutdown); an activated socket belongs to systemd.
+async fn bind(
+    paths: &Paths,
+    activated: Option<std::os::unix::net::UnixListener>,
+) -> Result<(UnixListener, bool), SableError> {
+    if let Some(listener) = activated {
+        return Ok((
+            UnixListener::from_std(listener).map_err(SableError::io)?,
+            false,
+        ));
     }
     ensure_parent(&paths.socket)?;
     if paths.socket.exists() {
@@ -95,12 +122,18 @@ async fn bind(paths: &Paths) -> Result<UnixListener, SableError> {
         }
         std::fs::remove_file(&paths.socket)?;
     }
-    UnixListener::bind(&paths.socket).map_err(SableError::io)
+    Ok((
+        UnixListener::bind(&paths.socket).map_err(SableError::io)?,
+        true,
+    ))
 }
 
-async fn run(paths: Paths) -> Result<(), SableError> {
+async fn run(
+    paths: Paths,
+    activated: Option<std::os::unix::net::UnixListener>,
+) -> Result<(), SableError> {
     paths.create_all()?;
-    let listener = bind(&paths).await?;
+    let (listener, owns_socket) = bind(&paths, activated).await?;
     let db = Db::open(paths.data.join("library.db"))?;
     let runners = runners::RunnerHost::new(&paths)?;
     let daemon = Daemon::new(
@@ -131,13 +164,15 @@ async fn run(paths: Paths) -> Result<(), SableError> {
     }
     daemon.shutdown.send_replace(true);
     let _ = server.await;
-    let _ = std::fs::remove_file(&paths.socket);
+    if owns_socket {
+        let _ = std::fs::remove_file(&paths.socket);
+    }
     tracing::info!("sabled stopped; running sessions keep going and are re-attached on restart");
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let activated = take_activated_listener();
     let cli = Cli::parse();
     if cli.probe_gpus {
         return runners::print_gpu_probe();
@@ -152,7 +187,17 @@ async fn main() -> ExitCode {
     if let Some(socket) = cli.socket {
         paths.socket = socket;
     }
-    match run(paths).await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            tracing::error!(%err, "cannot start the async runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(paths, activated)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{err}");
