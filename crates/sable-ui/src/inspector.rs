@@ -80,14 +80,77 @@ pub enum Edit {
     PostExit(String),
 }
 
-fn hook(command: &str) -> Option<HookCommand> {
-    let mut parts = command.split_whitespace().map(str::to_string);
-    Some(HookCommand {
-        program: parts.next()?,
-        args: parts.collect(),
-        working_dir: None,
-        timeout_ms: None,
-    })
+/// A hook as one editable line: the program and its arguments, each quoted when it
+/// needs to be, so the line splits back into the same words.
+pub fn hook_line(hook: &HookCommand) -> String {
+    std::iter::once(&hook.program)
+        .chain(&hook.args)
+        .map(|word| {
+            let plain = !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%$".contains(c));
+            if plain {
+                word.clone()
+            } else {
+                format!("'{}'", word.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Splits a hook line into words: whitespace separates them, quotes group them, and a
+/// backslash outside single quotes takes the next character literally.
+fn split_words(line: &str) -> Vec<String> {
+    let (mut words, mut word, mut quote, mut started) = (Vec::new(), String::new(), None, false);
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            ('\'' | '"', None) => (quote, started) = (Some(c), true),
+            (q, Some(open)) if q == open => quote = None,
+            ('\\', q) if q != Some('\'') => {
+                word.extend(chars.next());
+                started = true;
+            }
+            (c, None) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (c, _) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+/// Sets a hook's program and arguments from an edited line. The working directory and
+/// timeout, which the line does not show, are kept.
+fn edit_hook(hook: &mut Option<HookCommand>, line: &str) {
+    let mut words = split_words(line).into_iter();
+    let Some(program) = words.next() else {
+        *hook = None;
+        return;
+    };
+    let args = words.collect();
+    match hook {
+        Some(h) => (h.program, h.args) = (program, args),
+        None => {
+            *hook = Some(HookCommand {
+                program,
+                args,
+                working_dir: None,
+                timeout_ms: None,
+            });
+        }
+    }
 }
 
 /// Applies an edit to the game layer.
@@ -125,8 +188,8 @@ pub fn apply(patch: &mut ConfigPatch, edit: Edit) {
                 .collect();
             patch.save_paths = (!paths.is_empty()).then_some(paths);
         }
-        Edit::PreLaunch(cmd) => patch.pre_launch_cmd = hook(&cmd),
-        Edit::PostExit(cmd) => patch.post_exit_cmd = hook(&cmd),
+        Edit::PreLaunch(line) => edit_hook(&mut patch.pre_launch_cmd, &line),
+        Edit::PostExit(line) => edit_hook(&mut patch.post_exit_cmd, &line),
     }
 }
 
@@ -204,6 +267,41 @@ mod tests {
         assert_eq!(r.save_paths.value.unwrap(), ["$GAMEDIR/saves"]);
         assert!(game.clear("env.DXVK_HUD"));
         assert_eq!(resolve(&game).env["DXVK_HUD"].source, ConfigSource::Global);
+    }
+
+    #[test]
+    fn hooks_round_trip_through_their_line() {
+        let stored = HookCommand {
+            program: "/opt/My Tools/notify".into(),
+            args: vec![
+                "game started".into(),
+                "it's".into(),
+                String::new(),
+                "$HOME".into(),
+            ],
+            working_dir: Some("/tmp".into()),
+            timeout_ms: Some(1500),
+        };
+        let mut game = ConfigPatch {
+            pre_launch_cmd: Some(stored.clone()),
+            ..ConfigPatch::default()
+        };
+        apply(&mut game, Edit::PreLaunch(hook_line(&stored)));
+        assert_eq!(game.pre_launch_cmd.as_ref(), Some(&stored));
+
+        apply(
+            &mut game,
+            Edit::PreLaunch(r#"echo "two words" a\ b"#.into()),
+        );
+        let edited = game.pre_launch_cmd.clone().unwrap();
+        assert_eq!(edited.args, ["two words", "a b"]);
+        assert_eq!(
+            (edited.working_dir, edited.timeout_ms),
+            (stored.working_dir, Some(1500))
+        );
+
+        apply(&mut game, Edit::PreLaunch("  ".into()));
+        assert!(game.pre_launch_cmd.is_none());
     }
 
     #[test]

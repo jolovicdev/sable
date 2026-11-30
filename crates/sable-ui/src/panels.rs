@@ -183,12 +183,7 @@ fn sync_text_fields(s: &mut InspectorState) {
         .unwrap_or_default();
     s.save_paths = s.patch.save_paths.clone().unwrap_or_default().join("\n");
     let cmd = |h: &Option<sable_core::config::HookCommand>| {
-        h.as_ref().map_or_else(String::new, |h| {
-            std::iter::once(h.program.as_str())
-                .chain(h.args.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        h.as_ref().map_or_else(String::new, inspector::hook_line)
     };
     s.pre_launch = cmd(&s.patch.pre_launch_cmd);
     s.post_exit = cmd(&s.patch.post_exit_cmd);
