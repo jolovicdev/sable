@@ -61,13 +61,14 @@ struct Inner {
 }
 
 fn set_pragmas(conn: &Connection, extras: &[(&str, &str)]) -> Result<()> {
+    // First, so that switching the journal mode waits for other connections too.
+    conn.pragma_update(None, "busy_timeout", 5000)?;
     for &(k, v) in extras
         .iter()
         .chain(&[("foreign_keys", "ON"), ("temp_store", "MEMORY")])
     {
         conn.pragma_update(None, k, v)?;
     }
-    conn.pragma_update(None, "busy_timeout", 5000)?;
     Ok(())
 }
 
@@ -91,8 +92,13 @@ impl Db {
             std::fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(&path)?;
-        configure_connection(&conn)?;
-        migrate::run(&mut conn, &path)?;
+        {
+            // Handles opening a fresh or outdated database would otherwise race to
+            // apply the same migrations; they take turns and later ones find it current.
+            let _turn = migrate::exclusive(&path)?;
+            configure_connection(&conn)?;
+            migrate::run(&mut conn, &path)?;
+        }
 
         let (writer, mut rx) = mpsc::channel::<WriteJob>(WRITE_QUEUE_DEPTH);
         std::thread::Builder::new()

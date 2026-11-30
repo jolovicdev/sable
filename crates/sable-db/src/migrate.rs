@@ -19,6 +19,23 @@ pub fn backup_path_for(db_path: &Utf8Path, version: i64) -> Utf8PathBuf {
     db_path.with_file_name(format!("{name}.pre-v{version}.bak"))
 }
 
+/// Blocks until no other handle is setting up `db_path`; the returned file holds the
+/// lock until dropped.
+pub(crate) fn exclusive(db_path: &Utf8Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let name = db_path.file_name().unwrap_or("library.db");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(db_path.with_file_name(format!("{name}.lock")))?;
+    // SAFETY: flock only takes a lock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(file)
+}
+
 pub(crate) fn run(conn: &mut Connection, db_path: &Utf8Path) -> Result<()> {
     run_with(conn, db_path, MIGRATIONS)
 }

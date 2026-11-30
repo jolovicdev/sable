@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 camino.workspace = true
+libc.workspace = true
 rusqlite.workspace = true
 sable-core.workspace = true
 serde.workspace = true

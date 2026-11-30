@@ -100,3 +100,24 @@ async fn second_process_handle_on_same_file_sees_committed_rows() {
     assert_eq!(a.read(games::count).await.unwrap(), 25);
     assert_eq!(b.read(games::count).await.unwrap(), 25);
 }
+
+#[test]
+fn handles_opening_a_fresh_database_together_all_succeed() {
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(dir.path().join("library.db")).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Db::open(&path).map(drop)
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+    }
+}

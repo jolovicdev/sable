@@ -4297,6 +4297,7 @@ name = "sable-db"
 version = "0.1.0"
 dependencies = [
  "camino",
+ "libc",
  "rusqlite",
  "sable-core",
  "serde",
