@@ -48,6 +48,47 @@ impl DownloadCache {
         path.is_file().then_some((path, sha))
     }
 
+    fn cached(
+        &self,
+        url: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<Option<(Utf8PathBuf, String)>, SableError> {
+        if let Some((path, sha)) = self.lookup(url) {
+            check(expected_sha256, &sha, url)?;
+            return Ok(Some((path, sha)));
+        }
+        if let Some(expected) = expected_sha256 {
+            let path = self.blob(expected);
+            if path.is_file() {
+                self.index(url, expected)?;
+                return Ok(Some((path, expected.to_string())));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Holds an exclusive lock on `key`'s partial download for as long as the returned
+    /// file is open, so two fetches of one URL never write the same partial file.
+    async fn lock(&self, key: &str) -> Result<std::fs::File, SableError> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join("partial").join(format!("{key}.lock")))?;
+        loop {
+            // SAFETY: flock only takes a lock on a descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(file);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(err.into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
     /// Downloads `url` (or reuses the cache) and returns `(blob_path, sha256)`.
     pub async fn fetch(
         &self,
@@ -55,40 +96,84 @@ impl DownloadCache {
         expected_sha256: Option<&str>,
         progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<(Utf8PathBuf, String), SableError> {
-        if let Some((path, sha)) = self.lookup(url) {
-            check(expected_sha256, &sha, url)?;
-            return Ok((path, sha));
+        if let Some(hit) = self.cached(url, expected_sha256)? {
+            return Ok(hit);
         }
-        if let Some(expected) = expected_sha256 {
-            let path = self.blob(expected);
-            if path.is_file() {
-                self.index(url, expected)?;
-                return Ok((path, expected.to_string()));
+        let key = Self::url_key(url);
+        let _lock = self.lock(&key).await?;
+        // Another fetch of the same URL may have completed while this one waited.
+        if let Some(hit) = self.cached(url, expected_sha256)? {
+            return Ok(hit);
+        }
+        let partial = self.root.join("partial").join(&key);
+        let validator = self.root.join("partial").join(format!("{key}.validator"));
+        let sha = match self
+            .download(url, &partial, &validator, true, progress)
+            .await?
+        {
+            Some(sha) => sha,
+            None => {
+                remove_if_present(&partial)?;
+                self.download(url, &partial, &validator, false, progress)
+                    .await?
+                    .ok_or_else(|| network(format!("{url} sent a partial response")))?
             }
+        };
+        remove_if_present(&validator)?;
+        if let Err(err) = check(expected_sha256, &sha, url) {
+            std::fs::remove_file(&partial)?;
+            return Err(err);
         }
+        let blob = self.blob(&sha);
+        std::fs::rename(&partial, &blob)?;
+        self.index(url, &sha)?;
+        Ok((blob, sha))
+    }
 
-        let partial = self.root.join("partial").join(Self::url_key(url));
+    /// Downloads into `partial` and returns its SHA-256. An existing partial file is
+    /// resumed only when `resume` is set and a validator from the original response is
+    /// on record, sent as If-Range so a changed file is served whole instead of being
+    /// spliced onto the old bytes. Returns None when the server rejects the resume.
+    async fn download(
+        &self,
+        url: &str,
+        partial: &Utf8Path,
+        validator_path: &Utf8Path,
+        resume: bool,
+        progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<Option<String>, SableError> {
+        let validator = resume
+            .then(|| std::fs::read_to_string(validator_path).ok())
+            .flatten();
         let mut hasher = Sha256::new();
-        let mut have = match std::fs::File::open(&partial) {
-            Ok(mut file) => std::io::copy(&mut file, &mut hasher)?,
-            Err(_) => 0,
+        let mut have = match (&validator, std::fs::File::open(partial)) {
+            (Some(_), Ok(mut file)) => std::io::copy(&mut file, &mut hasher)?,
+            _ => 0,
         };
 
         let mut req = self.client.get(url);
-        if have > 0 {
-            req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        if let Some(validator) = validator.as_deref().filter(|_| have > 0) {
+            req = req
+                .header(reqwest::header::RANGE, format!("bytes={have}-"))
+                .header(reqwest::header::IF_RANGE, validator);
         }
         let resp = req.send().await.map_err(network)?;
         let status = resp.status();
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
-            std::fs::remove_file(&partial)?;
-            return Box::pin(self.fetch(url, expected_sha256, progress)).await;
+            return Ok(None);
         }
         let resp = resp.error_for_status().map_err(network)?;
         let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
-        if !resumed && have > 0 {
+        if resumed && range_start(&resp) != Some(have) {
+            return Ok(None);
+        }
+        if !resumed {
             hasher = Sha256::new();
             have = 0;
+            match response_validator(&resp) {
+                Some(v) => std::fs::write(validator_path, v)?,
+                None => remove_if_present(validator_path)?,
+            }
         }
         let total = resp.content_length().map(|len| len + have);
         let mut file = std::fs::OpenOptions::new()
@@ -96,7 +181,7 @@ impl DownloadCache {
             .write(true)
             .append(resumed)
             .truncate(!resumed)
-            .open(&partial)?;
+            .open(partial)?;
         let mut done = have;
         progress(done, total);
         let mut stream = resp.bytes_stream();
@@ -116,16 +201,7 @@ impl DownloadCache {
                 "download of {url} ended at {done} of {total} bytes"
             )));
         }
-
-        let sha = format!("{:x}", hasher.finalize());
-        if let Err(err) = check(expected_sha256, &sha, url) {
-            std::fs::remove_file(&partial)?;
-            return Err(err);
-        }
-        let blob = self.blob(&sha);
-        std::fs::rename(&partial, &blob)?;
-        self.index(url, &sha)?;
-        Ok((blob, sha))
+        Ok(Some(format!("{:x}", hasher.finalize())))
     }
 
     fn index(&self, url: &str, sha: &str) -> Result<(), SableError> {
@@ -140,6 +216,36 @@ impl DownloadCache {
         std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
         Ok(format!("{:x}", hasher.finalize()))
     }
+}
+
+fn remove_if_present(path: &Utf8Path) -> Result<(), SableError> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
+    }
+}
+
+/// A strong ETag, or else the Last-Modified date: what If-Range accepts.
+fn response_validator(resp: &reqwest::Response) -> Option<String> {
+    let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+    header(reqwest::header::ETAG)
+        .filter(|tag| !tag.starts_with("W/"))
+        .or_else(|| header(reqwest::header::LAST_MODIFIED))
+        .map(str::to_string)
+}
+
+/// First byte of a `Content-Range: bytes <start>-<end>/<total>` response.
+fn range_start(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes ")?
+        .split_once('-')?
+        .0
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn check(expected: Option<&str>, actual: &str, url: &str) -> Result<(), SableError> {

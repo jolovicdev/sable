@@ -517,6 +517,7 @@ async fn download_resumes_with_range_requests() {
     Mock::given(method("GET"))
         .and(path("/big.bin"))
         .and(header("range", "bytes=40000-"))
+        .and(header("if-range", "\"v1\""))
         .respond_with(
             ResponseTemplate::new(206)
                 .insert_header("content-range", "bytes 40000-99999/100000")
@@ -531,7 +532,9 @@ async fn download_resumes_with_range_requests() {
         "{:x}",
         <sha2::Sha256 as sha2::Digest>::digest(url.as_bytes())
     );
-    std::fs::write(env.root.join("cache/partial").join(&key), &body[..40_000]).unwrap();
+    let partial = env.root.join("cache/partial");
+    std::fs::write(partial.join(&key), &body[..40_000]).unwrap();
+    std::fs::write(partial.join(format!("{key}.validator")), "\"v1\"").unwrap();
     let (blob, got) = env.cache.fetch(&url, Some(&sha), &|_, _| {}).await.unwrap();
     assert_eq!(got, sha);
     assert_eq!(std::fs::read(blob).unwrap(), body);
@@ -540,6 +543,99 @@ async fn download_resumes_with_range_requests() {
         .fetch(&url, Some(&"0".repeat(64)), &|_, _| {})
         .await;
     assert!(matches!(wrong, Err(SableError::Conflict { .. })));
+}
+
+#[tokio::test]
+async fn a_partial_download_without_a_validator_starts_over() {
+    let server = MockServer::start().await;
+    let old: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let new: Vec<u8> = (0..100_000u32).map(|i| (i % 241) as u8).collect();
+    Mock::given(method("GET"))
+        .and(path("/latest.tar.gz"))
+        .and(header("range", "bytes=40000-"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 40000-99999/100000")
+                .set_body_bytes(new[40_000..].to_vec()),
+        )
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/latest.tar.gz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"v2\"")
+                .set_body_bytes(new.clone()),
+        )
+        .mount(&server)
+        .await;
+    let env = Env::new();
+    let url = format!("{}/latest.tar.gz", server.uri());
+    let key = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(url.as_bytes())
+    );
+    std::fs::write(env.root.join("cache/partial").join(&key), &old[..40_000]).unwrap();
+    let (blob, _) = env.cache.fetch(&url, None, &|_, _| {}).await.unwrap();
+    assert!(std::fs::read(blob).unwrap() == new);
+}
+
+/// Serves `body` slowly over plain HTTP so two downloads overlap.
+async fn serve_slowly(listener: tokio::net::TcpListener, body: Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let body = body.clone();
+        tokio::spawn(async move {
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            for chunk in body.chunks(8 * 1024) {
+                if sock.write_all(chunk).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_downloads_of_one_url_both_get_the_whole_file() {
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&body));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/game.tar.gz", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_slowly(listener, body));
+    let env = Env::new();
+    let root = env.root.join("cache");
+    let fetch = |delay: u64| {
+        let (url, root) = (url.clone(), root.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let cache = DownloadCache::new(&root).unwrap();
+            let (blob, got) = cache.fetch(&url, None, &|_, _| {}).await.unwrap();
+            (DownloadCache::hash_file(&blob).unwrap(), got)
+        })
+    };
+    let (first, second) = (fetch(0), fetch(300));
+    for result in [first.await.unwrap(), second.await.unwrap()] {
+        assert_eq!(result, (sha.clone(), sha.clone()));
+    }
+    server.abort();
 }
 
 #[tokio::test]
