@@ -6,7 +6,9 @@ use std::sync::Arc;
 use camino::{Utf8Path, Utf8PathBuf};
 use sable_core::records::{GameSource, SnapshotTrigger};
 use sable_core::time::unix_now;
-use sable_core::{Game, InstallState, LaunchTarget, RunnerKind, SableError, SessionId, SourceId};
+use sable_core::{
+    Game, GameId, InstallState, LaunchTarget, RunnerKind, SableError, SessionId, SourceId,
+};
 use sable_db::repo::{games, snapshots as snapshot_repo, sources, targets};
 use sable_ipc::Event;
 use sable_providers::cli_stores::{self, Legendary, Nile};
@@ -432,6 +434,21 @@ pub async fn notify_uninstall(daemon: &Daemon, game_sources: &[GameSource]) {
     }
 }
 
+fn cloud_state_path(daemon: &Daemon, game: GameId) -> Utf8PathBuf {
+    daemon.paths.data.join("cloud").join(format!("{game}.json"))
+}
+
+/// Forgets what was last synced for `game`, so the next sync treats both sides as new
+/// and cannot read missing local files as deletions.
+pub fn forget_cloud_state(daemon: &Daemon, game: GameId) {
+    let path = cloud_state_path(daemon, game);
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%err, %path, "cannot remove cloud sync state");
+    }
+}
+
 pub async fn cloud_sync(
     daemon: &Daemon,
     game: &Game,
@@ -484,15 +501,12 @@ pub async fn cloud_sync(
     if locations.is_empty() {
         return Ok(Vec::new());
     }
-    let state_path = daemon
-        .paths
-        .data
-        .join("cloud")
-        .join(format!("{}.json", game.id));
+    let state_path = cloud_state_path(daemon, game.id);
     let mut state: SyncState = std::fs::read(&state_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
+    state.forget_missing_locations(&locations);
     let plan = cloud::plan(
         &cloud::scan_local(&locations)?,
         &cloud_client.list().await?,

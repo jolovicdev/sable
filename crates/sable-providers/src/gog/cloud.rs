@@ -51,6 +51,19 @@ pub struct SyncState {
     pub files: BTreeMap<String, String>,
 }
 
+impl SyncState {
+    /// Drops the history of files whose save location is not on disk. A missing
+    /// location means the saves are not here (the game was reinstalled or its prefix
+    /// recreated), not that they were deleted, so those files sync as new.
+    pub fn forget_missing_locations(&mut self, locations: &[SaveLocation]) {
+        self.files.retain(|name, _| {
+            name.split_once('/')
+                .and_then(|(loc, _)| locations.iter().find(|l| l.name == loc))
+                .is_some_and(|l| l.path.is_dir())
+        });
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncPlan {
     pub upload: Vec<String>,

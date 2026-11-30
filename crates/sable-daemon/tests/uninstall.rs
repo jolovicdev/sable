@@ -325,3 +325,20 @@ async fn trash_left_by_an_interrupted_uninstall_is_cleaned_up() {
     assert!(keep.is_dir());
     std::fs::remove_dir_all(&lib).unwrap();
 }
+
+#[tokio::test]
+async fn deleting_files_forgets_cloud_sync_state() {
+    let lib = Utf8PathBuf::from_path_buf(tempfile::tempdir().unwrap().keep()).unwrap();
+    let mut env = started(&lib);
+    env.start_daemon();
+    let client = env.client().await;
+    let slug = install(&env, &client, "Cloudy", 1).await;
+    let id = client.list_games().await.unwrap()[0].id;
+    let state = root(&env).join(format!("data/sable/cloud/{id}.json"));
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(&state, "{\"files\":{}}").unwrap();
+
+    remove(&client, &slug, true).await.unwrap();
+    assert!(!state.exists());
+    std::fs::remove_dir_all(&lib).unwrap();
+}

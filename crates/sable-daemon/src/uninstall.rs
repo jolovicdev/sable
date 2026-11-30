@@ -255,6 +255,9 @@ pub async fn remove(
     if deleted {
         crate::stores::notify_uninstall(daemon, &game_sources).await;
     }
+    if delete_files || !keep_in_library {
+        crate::stores::forget_cloud_state(daemon, id);
+    }
     if !keep_in_library {
         let _ = std::fs::remove_dir_all(daemon.paths.media().join(id.to_string()));
     }

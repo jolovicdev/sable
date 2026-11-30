@@ -556,6 +556,27 @@ async fn cloud_conflict_snapshots_before_overwriting_and_never_clobbers_unresolv
     );
 }
 
+#[test]
+fn missing_save_location_downloads_instead_of_deleting_the_cloud_copy() {
+    let (_d, root) = temp();
+    let locations = vec![SaveLocation {
+        name: "saves".into(),
+        path: root.join("game/saves"),
+    }];
+    let remote = vec![RemoteFile {
+        name: "saves/slot1.sav".into(),
+        md5: md5_hex(b"progress"),
+        last_modified: None,
+    }];
+    let mut state = SyncState {
+        files: BTreeMap::from([("saves/slot1.sav".to_string(), md5_hex(b"progress"))]),
+    };
+    state.forget_missing_locations(&locations);
+    let plan = cloud::plan(&cloud::scan_local(&locations).unwrap(), &remote, &state).unwrap();
+    assert!(plan.delete_remote.is_empty(), "{plan:?}");
+    assert_eq!(plan.download, ["saves/slot1.sav"]);
+}
+
 #[tokio::test]
 async fn cloud_names_cannot_write_outside_the_save_location() {
     let server = MockServer::start().await;
