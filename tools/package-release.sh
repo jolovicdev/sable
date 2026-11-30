@@ -51,6 +51,7 @@ echo "Installed Sable to $prefix"
 EOF
 chmod 755 "$root/install.sh"
 tar -C "$stage" -czf "$dist/${pkg}.tar.gz" "$pkg"
+artifacts=("${pkg}.tar.gz")
 
 # --- Debian package ---
 if command -v dpkg-deb >/dev/null 2>&1; then
@@ -74,7 +75,11 @@ Homepage: https://github.com/jolovicdev/sable
 Description: Linux game library manager for Steam, GOG, Epic, Amazon, itch.io, Wine, Proton and emulators
 EOF
   dpkg-deb --root-owner-group --build "$deb" "$dist/sable_${version}_${deb_arch}.deb"
+  artifacts+=("sable_${version}_${deb_arch}.deb")
+else
+  echo "dpkg-deb not found; skipping the .deb package" >&2
 fi
 
-(cd "$dist" && sha256sum sable-* sable_* 2>/dev/null > SHA256SUMS)
+# Only this run's artifacts: dist/ may still hold packages of earlier versions.
+(cd "$dist" && sha256sum "${artifacts[@]}" > SHA256SUMS)
 ls -lh "$dist"

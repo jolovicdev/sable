@@ -88,7 +88,7 @@ cargo build --release
 tools/build-shim.sh   # optional: builds sable-shim under 400 KB (needs rust-src)
 ```
 
-Without `rust-src`, build the shim with `cargo build --profile shim -p sable-shim` (~540 KB).
+Without `rust-src`, build the shim with `cargo build --profile shim -p sable-shim --target x86_64-unknown-linux-gnu` (~540 KB), which puts it in the same place.
 
 Install the binaries next to each other (`sabled` looks for `sable-shim` beside itself):
 
@@ -100,7 +100,7 @@ install -Dm644 assets/icons/dev.sable.Launcher.svg \
     ~/.local/share/icons/hicolor/scalable/apps/dev.sable.Launcher.svg
 ```
 
-`sable` and `sable-cli` start `sabled` automatically on demand. For systemd socket activation, install `assets/systemd/sabled.{service,socket}` to `~/.config/systemd/user/`, point `ExecStart=` at `~/.local/bin/sabled`, and run `systemctl --user enable --now sabled.socket`.
+`sable` and `sable-cli` start `sabled` automatically on demand. For systemd socket activation, install `assets/systemd/sabled.{service,socket}` to `~/.config/systemd/user/`, point `ExecStart=` at `%h/.local/bin/sabled` (systemd does not expand `~`), and run `systemctl --user enable --now sabled.socket`.
 
 ## Quick start
 
