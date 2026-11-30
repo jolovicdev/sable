@@ -576,6 +576,32 @@ async fn edit_config(
     Ok(())
 }
 
+/// Applies a JSON patch to a configuration layer. Map fields (`env`, `dll_overrides`,
+/// `runner_options`) gain or replace the entries the patch names; any other field is
+/// replaced whole.
+fn merge_patch(current: &ConfigPatch, patch: &str) -> CliResult<ConfigPatch> {
+    const MAP_FIELDS: [&str; 3] = ["env", "dll_overrides", "runner_options"];
+    let mut merged = serde_json::to_value(current)?;
+    let update: serde_json::Value =
+        serde_json::from_str(patch).map_err(|e| format!("the patch is not valid JSON: {e}"))?;
+    let (Some(dst), Some(src)) = (merged.as_object_mut(), update.as_object()) else {
+        return Err("the patch must be a JSON object".into());
+    };
+    for (key, value) in src {
+        match (dst.get_mut(key), value) {
+            (Some(serde_json::Value::Object(have)), serde_json::Value::Object(add))
+                if MAP_FIELDS.contains(&key.as_str()) =>
+            {
+                have.extend(add.clone());
+            }
+            _ => {
+                dst.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(serde_json::from_value(merged)?)
+}
+
 async fn cmd_config(client: &Client, action: ConfigAction) -> CliResult {
     match action {
         ConfigAction::Show { game } => {
@@ -600,17 +626,7 @@ async fn cmd_config(client: &Client, action: ConfigAction) -> CliResult {
             }
         }
         ConfigAction::Set { scope, patch } => {
-            edit_config(client, &scope, |current| {
-                let mut merged = serde_json::to_value(&current)?;
-                let upd: serde_json::Value = serde_json::from_str(&patch)
-                    .map_err(|e| format!("the patch is not valid JSON: {e}"))?;
-                let (Some(dst), Some(src)) = (merged.as_object_mut(), upd.as_object()) else {
-                    return Err("the patch must be a JSON object".into());
-                };
-                dst.extend(src.clone());
-                Ok(serde_json::from_value(merged)?)
-            })
-            .await?;
+            edit_config(client, &scope, |current| merge_patch(&current, &patch)).await?;
             println!("Saved");
         }
         ConfigAction::Reset { scope, field } => {
@@ -957,5 +973,36 @@ async fn main() -> ExitCode {
             eprintln!("sable-cli: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sable_core::EnvOp;
+
+    use super::*;
+
+    #[test]
+    fn config_patches_add_map_entries_and_replace_other_fields() {
+        let first = merge_patch(
+            &ConfigPatch::default(),
+            r#"{"env": {"A": {"op": "set", "value": "1"}}, "gamemode": true}"#,
+        )
+        .unwrap();
+        let second = merge_patch(
+            &first,
+            r#"{"env": {"B": {"op": "unset"}}, "gamemode": false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            second.env,
+            [
+                ("A".to_string(), EnvOp::set("1")),
+                ("B".to_string(), EnvOp::Unset)
+            ]
+            .into()
+        );
+        assert_eq!(second.gamemode, Some(false));
+        assert!(merge_patch(&second, "[1]").is_err());
     }
 }
