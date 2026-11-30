@@ -71,6 +71,7 @@ impl Env {
     pub fn start_daemon(&mut self) {
         let mut cmd = Command::new(bin("sabled"));
         for (var, dir) in [
+            ("HOME", "home"),
             ("XDG_CONFIG_HOME", "config"),
             ("XDG_DATA_HOME", "data"),
             ("XDG_CACHE_HOME", "cache"),
