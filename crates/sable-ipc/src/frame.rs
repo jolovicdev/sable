@@ -33,6 +33,14 @@ pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
     Ok(rmp_serde::from_slice(body)?)
 }
 
+fn truncated() -> FrameError {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "connection closed in the middle of a frame",
+    )
+    .into()
+}
+
 fn check_len(prefix: [u8; 4]) -> Result<usize, FrameError> {
     let len = u32::from_be_bytes(prefix) as usize;
     (len <= MAX_FRAME_LEN)
@@ -40,12 +48,18 @@ fn check_len(prefix: [u8; 4]) -> Result<usize, FrameError> {
         .ok_or(FrameError::TooLarge(len))
 }
 
+/// End of stream is clean only on a frame boundary.
 pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, FrameError> {
     let mut prefix = [0u8; 4];
-    match reader.read_exact(&mut prefix) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err.into()),
+    let mut filled = 0;
+    while filled < prefix.len() {
+        match reader.read(&mut prefix[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => return Err(truncated()),
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.into()),
+        }
     }
     let mut body = vec![0u8; check_len(prefix)?];
     reader.read_exact(&mut body)?;
@@ -62,14 +76,18 @@ pub mod async_io {
 
     use super::*;
 
+    /// End of stream is clean only on a frame boundary.
     pub async fn read_frame<R: AsyncRead + Unpin>(
         reader: &mut R,
     ) -> Result<Option<Vec<u8>>, FrameError> {
         let mut prefix = [0u8; 4];
-        match reader.read_exact(&mut prefix).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(err) => return Err(err.into()),
+        let mut filled = 0;
+        while filled < prefix.len() {
+            match reader.read(&mut prefix[filled..]).await? {
+                0 if filled == 0 => return Ok(None),
+                0 => return Err(truncated()),
+                n => filled += n,
+            }
         }
         let mut body = vec![0u8; check_len(prefix)?];
         reader.read_exact(&mut body).await?;
@@ -111,6 +129,29 @@ mod tests {
             (&["a".into(), "b".into()][..], 42)
         );
         assert!(read_message::<u32>(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn truncated_length_prefix_is_an_error() {
+        let mut cursor = io::Cursor::new(vec![0u8, 0]);
+        assert!(matches!(read_frame(&mut cursor), Err(FrameError::Io(_))));
+        assert!(
+            read_frame(&mut io::Cursor::new(Vec::new()))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn truncated_length_prefix_is_an_error_async() {
+        let mut partial: &[u8] = &[0, 0, 1];
+        assert!(matches!(
+            async_io::read_frame(&mut partial).await,
+            Err(FrameError::Io(_))
+        ));
+        let mut empty: &[u8] = &[];
+        assert!(async_io::read_frame(&mut empty).await.unwrap().is_none());
     }
 
     #[test]
