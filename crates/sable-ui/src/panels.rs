@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use iced::Task;
-use sable_core::{ConfigPatch, ResolvedConfig, SessionId, SnapshotId, WineTool};
+use sable_core::{ConfigPatch, GameId, ResolvedConfig, SessionId, SnapshotId, WineTool};
 use sable_ipc::client::{Client, ClientError};
 use sable_ipc::{
     AddLocalGame, ConfigScopeRef, ExecutableInfo, GpuSummary, ImportSource, InstallPrompt,
@@ -44,6 +44,8 @@ fn wiz_task<T: Send + 'static>(
 pub struct InspectorState {
     pub open: bool,
     pub tab: Tab,
+    /// Game whose layer `patch` holds; edits are saved only while it is the game shown.
+    pub game: Option<GameId>,
     /// The game layer as stored.
     pub patch: ConfigPatch,
     pub resolved: Option<ResolvedConfig>,
@@ -68,6 +70,7 @@ pub struct InspectorState {
 /// Everything the inspector shows, loaded in one round trip.
 #[derive(Clone, Debug)]
 pub struct Loaded {
+    pub game: GameId,
     pub patch: Option<ConfigPatch>,
     pub resolved: Box<ResolvedConfig>,
     pub runtimes: Vec<RuntimeSummary>,
@@ -128,11 +131,12 @@ async fn resolve(client: &Client, game: String) -> Result<Box<ResolvedConfig>, C
     )
 }
 
-async fn load(client: Arc<Client>, slug: String) -> Result<Box<Loaded>, ClientError> {
+async fn load(client: Arc<Client>, game: GameId, slug: String) -> Result<Box<Loaded>, ClientError> {
     let scope = ConfigScopeRef::Game(slug.clone());
     let patch = call_resp!(client, Request::GetConfig { scope }, Response::Config)?;
     let resolved = resolve(&client, slug).await?;
     Ok(Box::new(Loaded {
+        game,
         patch,
         resolved,
         runtimes: client.runtimes().await?,
@@ -154,8 +158,13 @@ async fn save(
     resolve(&client, slug).await
 }
 
+/// Whether the inspector holds the layer of the game being shown.
+fn layer_loaded(app: &App) -> bool {
+    app.inspector.game.is_some() && app.inspector.game == app.detail.as_ref().map(|d| d.game.id)
+}
+
 fn persist(app: &App) -> Task<Message> {
-    let Some((c, slug)) = client_slug(app) else {
+    let Some((c, slug)) = client_slug(app).filter(|_| layer_loaded(app)) else {
         return Task::none();
     };
     let patch = app.inspector.patch.clone();
@@ -198,14 +207,22 @@ pub fn update_inspector(app: &mut App, msg: InspectorMsg) -> Task<Message> {
                 .and_then(|s| app.logs.get(&s.id))
                 .map(|l| sable_core::diagnostics::crash_hints(l.iter().map(|x| x.text.as_str())))
                 .unwrap_or_default();
-            if let Some((c, slug)) = client_slug(app) {
-                return insp_task(async move { load(c, slug).await.map_err(err) }, Loaded);
+            if let (Some((c, slug)), Some(d)) = (client_slug(app), &app.detail) {
+                let game = d.game.id;
+                return insp_task(
+                    async move { load(c, game, slug).await.map_err(err) },
+                    Loaded,
+                );
             }
         }
         Close => app.inspector.open = false,
         Tab(tab) => app.inspector.tab = tab,
         Loaded(Ok(loaded)) => {
+            if app.detail.as_ref().map(|d| d.game.id) != Some(loaded.game) {
+                return Task::none();
+            }
             let s = &mut app.inspector;
+            s.game = Some(loaded.game);
             s.patch = loaded.patch.unwrap_or_default();
             s.resolved = Some(*loaded.resolved);
             s.runtimes = loaded.runtimes;
@@ -213,6 +230,7 @@ pub fn update_inspector(app: &mut App, msg: InspectorMsg) -> Task<Message> {
             sync_text_fields(s);
         }
         Loaded(Err(e)) | Saved(Err(e)) => app.inspector.error = Some(e),
+        Edit(_) | Reset(_) | HooksCommit if !layer_loaded(app) => {}
         Edit(edit) => {
             inspector::apply(&mut app.inspector.patch, edit);
             return persist(app);

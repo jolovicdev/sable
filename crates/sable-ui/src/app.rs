@@ -431,6 +431,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 app.tab = DetailTab::Overview;
                 app.target = None;
                 app.detail_scrolled = false;
+                // The inspector's layer belongs to the previous game.
+                app.inspector = InspectorState::default();
             }
             for s in detail.sessions.iter().filter(|s| !s.state.is_terminal()) {
                 app.sessions.insert(s.id, s.clone());

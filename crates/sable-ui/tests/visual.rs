@@ -377,10 +377,12 @@ fn inspector_and_deck_mode_render() {
         None,
     );
     app.inspector.open = true;
+    let shown = app.detail.as_ref().unwrap().game.id;
     let _ = sable_ui::app::update(
         &mut app,
         sable_ui::app::Message::Inspector(sable_ui::panels::InspectorMsg::Loaded(Ok(Box::new(
             Loaded {
+                game: shown,
                 patch: Some(game_layer),
                 resolved: Box::new(resolved),
                 runtimes: vec![sable_ipc::RuntimeSummary {

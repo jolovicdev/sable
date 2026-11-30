@@ -29,6 +29,18 @@ fn game(title: &str, running: Option<SessionState>) -> GameSummary {
     }
 }
 
+fn detail(title: &str) -> sable_ipc::GameDetail {
+    sable_ipc::GameDetail {
+        game: sable_core::Game::new(title, sable_core::RunnerKind::Wine, "windows", 0),
+        targets: vec![],
+        sessions: vec![],
+        categories: vec![],
+        snapshots: vec![],
+        media: vec![],
+        sources: vec![],
+    }
+}
+
 fn session(game: &GameSummary, started_at: i64) -> SessionInfo {
     SessionInfo {
         kind: Default::default(),
@@ -230,9 +242,13 @@ fn inspector_edits_and_resets_the_game_layer() {
         None,
         None,
     );
+    let shown = detail("Shown");
+    let game = shown.game.id;
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(shown))));
     let _ = update(
         &mut app,
         Message::Inspector(InspectorMsg::Loaded(Ok(Box::new(Loaded {
+            game,
             patch: None,
             resolved: Box::new(resolved),
             runtimes: vec![],
@@ -370,4 +386,47 @@ fn palette_results_follow_a_library_refresh() {
             .iter()
             .all(|&i| i < app.palette_items.len())
     );
+}
+
+#[test]
+fn inspector_layer_stays_with_its_game() {
+    use sable_core::{ConfigPatch, resolve_config};
+    use sable_ui::inspector::{Edit, Switch};
+    use sable_ui::panels::{InspectorMsg, Loaded};
+    let mut app = App::new(Mode::Grid);
+    let (alpha, beta) = (detail("Alpha"), detail("Beta"));
+    let alpha_id = alpha.game.id;
+    let alpha_layer = ConfigPatch {
+        prefix_path: Some("/games/alpha/prefix".into()),
+        ..ConfigPatch::default()
+    };
+    let loaded = |game| {
+        Message::Inspector(InspectorMsg::Loaded(Ok(Box::new(Loaded {
+            game,
+            patch: Some(alpha_layer.clone()),
+            resolved: Box::new(resolve_config(
+                &ConfigPatch::builtin_defaults(),
+                None,
+                None,
+                Some(&alpha_layer),
+                None,
+            )),
+            runtimes: vec![],
+            gpus: vec![],
+        }))))
+    };
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(alpha))));
+    let _ = update(&mut app, Message::Inspector(InspectorMsg::Open));
+    let _ = update(&mut app, loaded(alpha_id));
+    assert!(app.inspector.patch.prefix_path.is_some());
+
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(beta))));
+    // A load for Alpha that was still in flight arrives after the switch.
+    let _ = update(&mut app, loaded(alpha_id));
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Edit(Edit::Switch(Switch::Esync, true))),
+    );
+    assert!(app.inspector.patch.prefix_path.is_none());
+    assert!(app.inspector.patch.is_empty());
 }
