@@ -1,0 +1,137 @@
+//! The shim binary driven over its control socket, the way `sabled` drives it.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use camino::{Utf8Path, Utf8PathBuf};
+use sable_ipc::frame;
+use sable_ipc::shim::{DaemonToShim, ShimCommand, ShimExit, ShimLaunch, ShimPhase, ShimToDaemon};
+
+struct Shim {
+    _dir: tempfile::TempDir,
+    root: Utf8PathBuf,
+    child: Child,
+    stream: UnixStream,
+    phases: Vec<ShimPhase>,
+    primary: Option<i32>,
+}
+
+fn connect(control: &Utf8Path) -> UnixStream {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(stream) = UnixStream::connect(control) {
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            return stream;
+        }
+        assert!(Instant::now() < deadline, "shim never listened");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl Shim {
+    fn spawn() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let control = root.join("c.sock");
+        let child = Command::new(env!("CARGO_BIN_EXE_sable-shim"))
+            .args(["--session", "test", "--control", control.as_str()])
+            .args(["--log", root.join("s.log").as_str()])
+            .args(["--result", root.join("s.result").as_str()])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stream = connect(&control);
+        Self {
+            _dir: dir,
+            root,
+            child,
+            stream,
+            phases: Vec::new(),
+            primary: None,
+        }
+    }
+
+    fn send(&mut self, msg: &DaemonToShim) {
+        std::io::Write::write_all(&mut self.stream, &frame::encode(msg).unwrap()).unwrap();
+    }
+
+    fn start(&mut self, script: &str, shared_prefix: bool) {
+        let launch = ShimLaunch {
+            command: ShimCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: BTreeMap::new(),
+            },
+            working_dir: self.root.clone(),
+            graceful_drain_ms: 500,
+            include_process_names: vec![],
+            exclude_process_names: vec![],
+            drain_kill: None,
+            cgroup_dir: None,
+            shared_prefix,
+        };
+        self.send(&DaemonToShim::Start(Box::new(launch)));
+    }
+
+    /// Reads messages for up to `wait`; acknowledges and returns the exit if it arrives.
+    fn pump(&mut self, wait: Duration) -> Option<ShimExit> {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            match frame::read_message::<ShimToDaemon>(&mut self.stream) {
+                Ok(Some(ShimToDaemon::Phase { phase, .. })) => self.phases.push(phase),
+                Ok(Some(ShimToDaemon::Spawned { primary_pid, .. })) => {
+                    self.primary = Some(primary_pid);
+                }
+                Ok(Some(ShimToDaemon::Exited(exit))) => {
+                    self.send(&DaemonToShim::AckExit);
+                    return Some(exit);
+                }
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Shim {
+    fn drop(&mut self) {
+        if let Some(pid) = self.primary {
+            // SAFETY: kills the simulated game this test started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        s.rsplit_once(')')
+            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+    })
+}
+
+#[test]
+fn stop_kills_a_game_that_ignores_sigterm() {
+    for shared_prefix in [false, true] {
+        let mut shim = Shim::spawn();
+        shim.start("trap '' TERM; exec sleep 30", shared_prefix);
+        shim.pump(Duration::from_millis(500));
+        let pid = shim.primary.expect("no Spawned message");
+        shim.send(&DaemonToShim::Stop { grace_ms: 500 });
+        let exit = shim.pump(Duration::from_secs(5));
+        assert!(
+            !alive(pid),
+            "shared_prefix={shared_prefix}: the game survived the stop; phases {:?}",
+            shim.phases
+        );
+        assert!(exit.is_some_and(|e| e.stopped_by_request));
+    }
+}

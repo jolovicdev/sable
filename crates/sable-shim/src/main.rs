@@ -361,7 +361,8 @@ impl Supervisor<'_> {
             }
 
             match phase {
-                ShimPhase::Bootstrapping | ShimPhase::Draining if foreground > 0 => {
+                // A stop keeps draining toward its deadline while the game dies.
+                ShimPhase::Bootstrapping | ShimPhase::Draining if foreground > 0 && !stopping => {
                     if phase == ShimPhase::Draining {
                         self.logs
                             .note("foreground process appeared again, resuming");

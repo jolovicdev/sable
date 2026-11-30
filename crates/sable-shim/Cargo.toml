@@ -12,5 +12,8 @@ camino.workspace = true
 libc.workspace = true
 sable-ipc.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

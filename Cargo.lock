@@ -4416,6 +4416,7 @@ dependencies = [
  "camino",
  "libc",
  "sable-ipc",
+ "tempfile",
 ]
 
 [[package]]
