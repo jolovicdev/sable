@@ -16,6 +16,23 @@ pub enum Tab {
     Saves,
 }
 
+impl Tab {
+    /// The switches this tab shows, in the order controller focus visits them.
+    pub fn switches(self) -> &'static [Switch] {
+        match self {
+            Self::Launch => &[
+                Switch::Esync,
+                Switch::Fsync,
+                Switch::Ntsync,
+                Switch::Gamemode,
+                Switch::InhibitSleep,
+            ],
+            Self::Graphics => &[Switch::Wayland, Switch::Hdr],
+            Self::Environment | Self::Saves => &[],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
     Esync,
@@ -30,9 +47,6 @@ pub enum Switch {
 macro_rules! switches {
     ($(($v:ident, $f:ident, $label:expr)),+ $(,)?) => {
         impl Switch {
-            /// All switches in controller focus order.
-            pub const ALL: &[Self] = &[$(Self::$v),+];
-
             pub fn field(self) -> &'static str {
                 match self { $(Self::$v => stringify!($f)),+ }
             }

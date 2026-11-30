@@ -74,13 +74,14 @@ fn input_field<'a>(
     field(label, src, inp.into())
 }
 
-fn switch_row<'a>(app: &App, index: usize) -> Element<'a, InspectorMsg> {
+fn switch_row<'a>(app: &App, s: Switch) -> Element<'a, InspectorMsg> {
     let Some(r) = &app.inspector.resolved else {
         return Space::new().into();
     };
-    let s = Switch::ALL[index];
     let (on, source) = s.resolved(r);
-    let focused = app.mode == Mode::Deck && app.zone == Zone::Inspector(index);
+    let position = app.inspector.tab.switches().iter().position(|&x| x == s);
+    let focused =
+        app.mode == Mode::Deck && matches!(app.zone, Zone::Inspector(i) if position == Some(i));
     let accent = app.accent();
     let ctrl = toggle(on, accent, move |v| InspectorMsg::Edit(Edit::Switch(s, v))).into();
     field_row(s.label(), (source, s.field()), ctrl, focused, accent)
@@ -287,12 +288,12 @@ fn tab_launch<'a>(app: &'a App, r: &ResolvedConfig, accent: Color) -> Element<'a
         ),
         wine_tools(app),
         hairline(),
-        switch_row(app, 0),
-        switch_row(app, 1),
-        switch_row(app, 2),
+        switch_row(app, Switch::Esync),
+        switch_row(app, Switch::Fsync),
+        switch_row(app, Switch::Ntsync),
         hairline(),
-        switch_row(app, 5),
-        switch_row(app, 6),
+        switch_row(app, Switch::Gamemode),
+        switch_row(app, Switch::InhibitSleep),
     ]
     .into()
 }
@@ -344,8 +345,8 @@ fn tab_graphics<'a>(app: &'a App, r: &ResolvedConfig, accent: Color) -> Element<
         |v| InspectorMsg::Edit(Edit::MangoHud(v)),
     );
     column![
-        switch_row(app, 3),
-        switch_row(app, 4),
+        switch_row(app, Switch::Wayland),
+        switch_row(app, Switch::Hdr),
         hairline(),
         field(
             "Gamescope",

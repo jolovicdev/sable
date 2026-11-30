@@ -15,7 +15,6 @@ use crate::daemon::{self, Link};
 use crate::focus::{self, Dir, Layout, Zone};
 use crate::gamepad::{Family, Pad};
 use crate::hero::Artwork;
-use crate::inspector::Switch;
 use crate::model::{self, Filter, GridWindow, Search};
 use crate::panels::{self, InspectorMsg, InspectorState, WizardMsg, WizardState};
 use crate::theme;
@@ -650,7 +649,7 @@ pub fn layout(app: &App) -> Layout {
         columns: grid_metrics(app).1.columns,
         tabs: DetailTab::ALL.len(),
         inspector_fields: if app.inspector.open {
-            Switch::ALL.len()
+            app.inspector.tab.switches().len()
         } else {
             0
         },
@@ -702,7 +701,7 @@ fn activate(app: &mut App) -> Task<Message> {
         }),
         Zone::Inspect => Some(Message::Inspector(InspectorMsg::Open)),
         Zone::Tab(i) => Some(Message::Tab(DetailTab::ALL[i.min(3)])),
-        Zone::Inspector(i) => Switch::ALL.get(i).map(|&sw| {
+        Zone::Inspector(i) => app.inspector.tab.switches().get(i).map(|&sw| {
             let on = app
                 .inspector
                 .resolved

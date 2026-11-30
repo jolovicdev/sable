@@ -479,3 +479,60 @@ fn browsing_in_a_prompt_fills_its_answer() {
     assert_eq!(app.wizard.answer, "/media/disc2.iso");
     assert!(app.wizard.path.is_empty());
 }
+
+#[test]
+fn deck_focus_only_reaches_switches_on_the_shown_tab() {
+    use iced::keyboard::key::Named;
+    use sable_core::{ConfigPatch, resolve_config};
+    use sable_ui::focus::Zone;
+    use sable_ui::inspector::Tab;
+    use sable_ui::panels::{InspectorMsg, Loaded};
+    let key = |named| {
+        Message::Key(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(named),
+            modified_key: iced::keyboard::Key::Named(named),
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let mut app = App::new(Mode::Deck);
+    let shown = detail("Alpha");
+    let game = shown.game.id;
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(shown))));
+    let _ = update(&mut app, Message::Inspector(InspectorMsg::Open));
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Loaded(Ok(Box::new(Loaded {
+            game,
+            patch: None,
+            resolved: Box::new(resolve_config(
+                &ConfigPatch::builtin_defaults(),
+                None,
+                None,
+                None,
+                None,
+            )),
+            runtimes: vec![],
+            gpus: vec![],
+        })))),
+    );
+    assert_eq!(app.inspector.tab, Tab::Launch);
+    let _ = update(&mut app, key(Named::ArrowRight));
+    let _ = update(&mut app, key(Named::ArrowRight));
+    for _ in 0..10 {
+        let _ = update(&mut app, key(Named::ArrowDown));
+    }
+    assert_eq!(app.zone, Zone::Inspector(Tab::Launch.switches().len() - 1));
+    for _ in 0..2 {
+        let _ = update(&mut app, key(Named::ArrowUp));
+    }
+    let _ = update(&mut app, key(Named::Enter));
+    assert_eq!(app.inspector.patch.wine_wayland, None);
+    assert_eq!(app.inspector.patch.hdr, None);
+    assert!(app.inspector.patch.ntsync.is_some());
+}
