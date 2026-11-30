@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.sable.Launcher</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Sable</name>
+  <summary>Play and manage games from every store, Wine, Proton and emulators</summary>
+  <description>
+    <p>
+      Sable keeps your whole game library in one place: Steam, GOG, Epic, Amazon and itch.io
+      games, Windows games through Proton or Wine, native Linux games and emulated consoles.
+    </p>
+    <p>
+      A background supervisor tracks every game in its own process group, so launchers that
+      exit early, Wine helpers that linger and crashes are all accounted for, playtime is exact,
+      and closing the window never interrupts a game. Installers run in a staging area and only
+      land in your library when they succeed. Existing Lutris, Heroic and Steam libraries can be
+      imported without changing them.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.sable.Launcher.desktop</launchable>
+  <url type="homepage">https://github.com/jolovicdev/sable</url>
+  <developer id="dev.sable">
+    <name>Sable contributors</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>gamepad</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-11-30"/>
+  </releases>
+</component>

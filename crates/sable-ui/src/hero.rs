@@ -1,0 +1,395 @@
+//! Full-bleed hero backdrop rendered with a custom WGSL pipeline.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use iced::wgpu::{self, util::DeviceExt, *};
+use iced::widget::shader::{self, Pipeline as ShaderPipeline, Viewport};
+use iced::{Color, Rectangle, mouse};
+
+/// Decoded artwork shared between frames.
+#[derive(Debug)]
+pub struct Artwork {
+    pub key: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Shader program drawing the blurred, darkened backdrop of `art`.
+#[derive(Clone, Debug)]
+pub struct Backdrop {
+    pub art: Arc<Artwork>,
+    pub canvas: Color,
+    /// Overall brightness of the artwork (0..=1).
+    pub dim: f32,
+}
+
+impl<Message> shader::Program<Message> for Backdrop {
+    type State = ();
+    type Primitive = Self;
+
+    fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> Self {
+        self.clone()
+    }
+}
+
+const LEVELS: usize = 4;
+type Params = [[f32; 4]; 3];
+
+struct Blurred {
+    width: u32,
+    height: u32,
+    /// Blur passes, recorded once on the first render.
+    passes: Vec<(bool, TextureView, BindGroup)>,
+    blurred: AtomicBool,
+    composite: BindGroup,
+}
+
+pub struct Pipeline {
+    down: RenderPipeline,
+    up: RenderPipeline,
+    composite: RenderPipeline,
+    layout: BindGroupLayout,
+    sampler: Sampler,
+    format: TextureFormat,
+    composite_params: Buffer,
+    cache: HashMap<u64, Blurred>,
+    current: Option<u64>,
+}
+
+fn to_bytes(p: Params) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    for (i, f) in p.into_iter().flatten().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+fn uniform(device: &Device, params: Params) -> Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("sable hero params"),
+        contents: &to_bytes(params),
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    })
+}
+
+fn ext(w: u32, h: u32) -> Extent3d {
+    Extent3d {
+        width: w.max(1),
+        height: h.max(1),
+        depth_or_array_layers: 1,
+    }
+}
+
+fn tex(
+    device: &Device,
+    (w, h): (u32, u32),
+    format: TextureFormat,
+    usage: TextureUsages,
+) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label: Some("sable hero level"),
+        size: ext(w, h),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+fn draw_pass(
+    encoder: &mut CommandEncoder,
+    view: &TextureView,
+    clear: bool,
+    scissor: Option<&Rectangle<u32>>,
+    pipeline: &RenderPipeline,
+    bind: &BindGroup,
+) {
+    let load = if clear {
+        LoadOp::Clear(wgpu::Color::BLACK)
+    } else {
+        LoadOp::Load
+    };
+    let mut rp = encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some("sable hero"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load,
+                store: StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    });
+    if let Some(c) = scissor {
+        rp.set_scissor_rect(c.x, c.y, c.width.max(1), c.height.max(1));
+    }
+    rp.set_pipeline(pipeline);
+    rp.set_bind_group(0, bind, &[]);
+    rp.draw(0..3, 0..1);
+}
+
+impl ShaderPipeline for Pipeline {
+    fn new(device: &Device, _: &Queue, format: TextureFormat) -> Self {
+        let module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("sable hero"),
+            source: ShaderSource::Wgsl(include_str!("hero.wgsl").into()),
+        });
+        let bgl = |binding, ty| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("sable hero layout"),
+            entries: &[
+                bgl(
+                    0,
+                    BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                ),
+                bgl(1, BindingType::Sampler(SamplerBindingType::Filtering)),
+                bgl(
+                    2,
+                    BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+            ],
+        });
+        let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("sable hero pipeline layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let make = |ep: &str| {
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(ep),
+                layout: Some(&pl),
+                vertex: VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &module,
+                    entry_point: Some(ep),
+                    targets: &[Some(ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("sable hero sampler"),
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            down: make("fs_down"),
+            up: make("fs_up"),
+            composite: make("fs_composite"),
+            composite_params: uniform(device, [[0.0; 4]; 3]),
+            layout,
+            sampler,
+            format,
+            cache: HashMap::new(),
+            current: None,
+        }
+    }
+
+    fn trim(&mut self) {
+        let current = self.current;
+        self.cache.retain(|k, _| Some(*k) == current);
+    }
+}
+
+impl Pipeline {
+    fn bind(&self, device: &Device, view: &TextureView, params: &Buffer) -> BindGroup {
+        device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sable hero bind"),
+            layout: &self.layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn prepare_art(&mut self, device: &Device, queue: &Queue, art: &Artwork) {
+        if self.cache.contains_key(&art.key) {
+            return;
+        }
+        let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT;
+        let source = tex(
+            device,
+            (art.width, art.height),
+            TextureFormat::Rgba8UnormSrgb,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        );
+        let buf_layout = TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * art.width),
+            rows_per_image: Some(art.height),
+        };
+        queue.write_texture(
+            source.as_image_copy(),
+            &art.rgba,
+            buf_layout,
+            ext(art.width, art.height),
+        );
+        let mut views = vec![source.create_view(&Default::default())];
+        let mut sizes = vec![(art.width, art.height)];
+        for level in 1..=LEVELS {
+            let sz = ((art.width >> level).max(1), (art.height >> level).max(1));
+            views.push(tex(device, sz, self.format, usage).create_view(&Default::default()));
+            sizes.push(sz);
+        }
+        let mut passes = Vec::with_capacity(LEVELS * 2 - 1);
+        let mut push = |down: bool, src: &TextureView, dst: TextureView, (sw, sh): (u32, u32)| {
+            let p = uniform(
+                device,
+                [
+                    [0.5 / sw as f32, 0.5 / sh as f32, 0.0, 0.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                ],
+            );
+            passes.push((down, dst, self.bind(device, src, &p)));
+        };
+        for level in 1..=LEVELS {
+            push(
+                true,
+                &views[level - 1],
+                views[level].clone(),
+                sizes[level - 1],
+            );
+        }
+        // Upsample back to half resolution into fresh textures so no pass reads its own target.
+        let mut src = views[LEVELS].clone();
+        for level in (1..LEVELS).rev() {
+            let out =
+                tex(device, sizes[level], self.format, usage).create_view(&Default::default());
+            push(false, &src, out.clone(), sizes[level + 1]);
+            src = out;
+        }
+        let composite = self.bind(device, &src, &self.composite_params);
+        let (width, height) = sizes[1];
+        self.cache.insert(
+            art.key,
+            Blurred {
+                width,
+                height,
+                passes,
+                blurred: AtomicBool::new(false),
+                composite,
+            },
+        );
+    }
+}
+
+impl shader::Primitive for Backdrop {
+    type Pipeline = Pipeline;
+
+    fn prepare(
+        &self,
+        pipeline: &mut Pipeline,
+        device: &Device,
+        queue: &Queue,
+        bounds: &Rectangle,
+        viewport: &Viewport,
+    ) {
+        pipeline.prepare_art(device, queue, &self.art);
+        pipeline.current = Some(self.art.key);
+        let Some(blurred) = pipeline.cache.get(&self.art.key) else {
+            return;
+        };
+        let scale = viewport.scale_factor();
+        let (bw, bh) = (bounds.width * scale, bounds.height * scale);
+        // Cover fit: scale the artwork so it fills the bounds, cropping the overflow evenly.
+        let (iw, ih) = (blurred.width as f32, blurred.height as f32);
+        let fit = (bw / iw).max(bh / ih);
+        let (uw, uh) = (bw / (iw * fit), bh / (ih * fit));
+        // Shader output to an sRGB target is encoded by the hardware, so the canvas must be linear.
+        let lin = |c: f32| {
+            if !pipeline.format.is_srgb() {
+                c
+            } else if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let params: Params = [
+            [uw, uh, (1.0 - uw) * 0.5, (1.0 - uh) * 0.2],
+            [
+                lin(self.canvas.r),
+                lin(self.canvas.g),
+                lin(self.canvas.b),
+                self.dim,
+            ],
+            [bounds.x * scale, bounds.y * scale, bw.max(1.0), bh.max(1.0)],
+        ];
+        queue.write_buffer(&pipeline.composite_params, 0, &to_bytes(params));
+    }
+
+    fn render(
+        &self,
+        pipeline: &Pipeline,
+        encoder: &mut CommandEncoder,
+        target: &TextureView,
+        clip: &Rectangle<u32>,
+    ) {
+        let Some(blurred) = pipeline.cache.get(&self.art.key) else {
+            return;
+        };
+        if !blurred.blurred.swap(true, Ordering::AcqRel) {
+            for (down, view, bind) in &blurred.passes {
+                let p = if *down { &pipeline.down } else { &pipeline.up };
+                draw_pass(encoder, view, true, None, p, bind);
+            }
+        }
+        draw_pass(
+            encoder,
+            target,
+            false,
+            Some(clip),
+            &pipeline.composite,
+            &blurred.composite,
+        );
+    }
+}

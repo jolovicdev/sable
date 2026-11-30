@@ -1,0 +1,31 @@
+[package]
+name = "sable-ui"
+description = "Sable desktop and controller interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sable"
+path = "src/main.rs"
+
+[dependencies]
+camino.workspace = true
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "image", "tokio", "advanced", "wayland", "x11", "crisp", "thread-pool"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+gilrs = "0.11"
+ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
+nucleo = "0.5"
+sable-core.workspace = true
+sable-ipc = { workspace = true, features = ["client"] }
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+iced_test = "0.14"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true

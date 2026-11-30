@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Sable
+GenericName=Game Library
+Comment=Play and manage games from every store, Wine, Proton and emulators
+Exec=sable
+Icon=dev.sable.Launcher
+Terminal=false
+Categories=Game;
+Keywords=games;launcher;wine;proton;steam;gog;emulator;lutris;
+StartupWMClass=sable
+Actions=Deck;
+
+[Desktop Action Deck]
+Name=Open in deck mode
+Exec=sable --deck
