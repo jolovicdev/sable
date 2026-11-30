@@ -446,8 +446,7 @@ async fn start(
         .write(move |tx| sessions::set_supervision(tx, id, unit.as_deref(), Some(pid)))
         .await?;
 
-    let (reader, writer) = connect_control(&control).await?.into_split();
-    *live.control.lock().await = Some(writer);
+    let (reader, mut writer) = connect_control(&control).await?.into_split();
     let partners = crate::runners::prefix_partners(daemon, live.id);
     let display = prepared.spec.display_command();
     let launch = ShimLaunch {
@@ -476,16 +475,25 @@ async fn start(
         cgroup_dir: shim.cgroup_dir.clone(),
         shared_prefix: !partners.is_empty(),
     };
-    if let Err(err) = live.check_stop() {
-        daemon.backend.kill(&shim).await;
-        return Err(err);
-    }
-    note(daemon, live, format!("launching {display}"));
-    if !live.send(&DaemonToShim::Start(Box::new(launch))).await {
-        daemon.backend.kill(&shim).await;
-        return Err(SableError::internal(
-            "session supervisor closed its control socket",
-        ));
+    {
+        // The writer is published only after Start is written, and the stop check
+        // runs under the same lock, so a Stop can never reach the shim ahead of Start.
+        let mut slot = live.control.lock().await;
+        if let Err(err) = live.check_stop() {
+            drop(slot);
+            daemon.backend.kill(&shim).await;
+            return Err(err);
+        }
+        note(daemon, live, format!("launching {display}"));
+        let start = DaemonToShim::Start(Box::new(launch));
+        if async_io::write_message(&mut writer, &start).await.is_err() {
+            drop(slot);
+            daemon.backend.kill(&shim).await;
+            return Err(SableError::internal(
+                "session supervisor closed its control socket",
+            ));
+        }
+        *slot = Some(writer);
     }
     set_state(daemon, live, SessionState::Bootstrapping).await;
     for partner in partners {
@@ -731,12 +739,13 @@ async fn stop_live(daemon: &Daemon, live: &LiveSession) -> Result<(), SableError
     if live.send(&DaemonToShim::Stop { grace_ms: 5000 }).await {
         return Ok(());
     }
+    // Until Start is sent, `start` sees the request and cancels the launch itself.
+    if live.info().state == SessionState::Preparing {
+        return Ok(());
+    }
     let shim = lock(&live.runtime).shim.clone();
     if let Some(shim) = shim {
         daemon.backend.kill(&shim).await;
-        return Ok(());
-    }
-    if live.info().state == SessionState::Preparing {
         return Ok(());
     }
     Err(SableError::NotRunning {

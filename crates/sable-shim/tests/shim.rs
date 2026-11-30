@@ -62,7 +62,12 @@ impl Shim {
     }
 
     fn start(&mut self, script: &str, shared_prefix: bool) {
-        let launch = ShimLaunch {
+        let launch = self.launch(script, shared_prefix);
+        self.send(&DaemonToShim::Start(Box::new(launch)));
+    }
+
+    fn launch(&self, script: &str, shared_prefix: bool) -> ShimLaunch {
+        ShimLaunch {
             command: ShimCommand {
                 program: "/bin/sh".into(),
                 args: vec!["-c".into(), script.into()],
@@ -75,8 +80,7 @@ impl Shim {
             drain_kill: None,
             cgroup_dir: None,
             shared_prefix,
-        };
-        self.send(&DaemonToShim::Start(Box::new(launch)));
+        }
     }
 
     /// Reads messages for up to `wait`; acknowledges and returns the exit if it arrives.
@@ -134,4 +138,29 @@ fn stop_kills_a_game_that_ignores_sigterm() {
         );
         assert!(exit.is_some_and(|e| e.stopped_by_request));
     }
+}
+
+#[test]
+fn stop_before_start_never_launches_the_game() {
+    let mut shim = Shim::spawn();
+    let marker = shim.root.join("launched");
+    // Both frames go out in one write, so the shim reads Stop with Start already queued.
+    let mut early = frame::encode(&DaemonToShim::Stop { grace_ms: 100 }).unwrap();
+    early.extend(
+        frame::encode(&DaemonToShim::Start(Box::new(
+            shim.launch(&format!("touch {marker}"), false),
+        )))
+        .unwrap(),
+    );
+    std::io::Write::write_all(&mut shim.stream, &early).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shim.child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the shim kept waiting after Stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!marker.exists(), "the game started after a Stop");
 }

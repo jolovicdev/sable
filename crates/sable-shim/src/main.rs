@@ -484,12 +484,19 @@ fn main() -> ExitCode {
         .name("control-accept".into())
         .spawn(move || accept_loop(listener, c, inbox_tx));
 
-    let Some(launch) = wait_for(&inbox, START_TIMEOUT, |m| match m {
-        DaemonToShim::Start(l) => Some(*l),
+    let start = wait_for(&inbox, START_TIMEOUT, |m| match m {
+        DaemonToShim::Start(l) => Some(Some(*l)),
+        DaemonToShim::Stop { .. } => Some(None),
         _ => None,
-    }) else {
+    });
+    let Some(Some(launch)) = start else {
         let _ = std::fs::remove_file(&args.control);
-        return ExitCode::from(1);
+        // Stopped before Start: the game is never launched.
+        return if start.is_some() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     };
 
     let log_file = match LogFile::open(&args.log) {
