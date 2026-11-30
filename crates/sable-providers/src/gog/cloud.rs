@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use reqwest::Method;
 use sable_core::SableError;
 use serde::{Deserialize, Serialize};
@@ -221,7 +221,12 @@ impl CloudClient<'_> {
 fn local_path(locations: &[SaveLocation], name: &str) -> Option<Utf8PathBuf> {
     let (loc, rel) = name.split_once('/')?;
     let location = locations.iter().find(|l| l.name == loc)?;
-    (!rel.split('/').any(|p| p == "..")).then(|| location.path.join(rel))
+    let rel = Utf8Path::new(rel);
+    let contained = rel.components().next().is_some()
+        && rel
+            .components()
+            .all(|c| matches!(c, Utf8Component::Normal(_)));
+    contained.then(|| location.path.join(rel))
 }
 
 /// Applies a plan. Unresolved conflicts are returned untouched.

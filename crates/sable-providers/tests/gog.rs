@@ -29,6 +29,16 @@ fn zlib(data: &[u8]) -> Vec<u8> {
     e.finish().unwrap()
 }
 
+fn cloud_client<'a>(endpoints: &'a Endpoints, client: &'a reqwest::Client) -> CloudClient<'a> {
+    CloudClient {
+        endpoints,
+        client,
+        user_id: "4242",
+        client_id: "5555",
+        token: "game-token",
+    }
+}
+
 fn temp() -> (tempfile::TempDir, Utf8PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let p = Utf8PathBuf::from_path_buf(d.path().to_path_buf()).unwrap();
@@ -487,13 +497,7 @@ async fn cloud_conflict_snapshots_before_overwriting_and_never_clobbers_unresolv
         .await;
     let endpoints = Endpoints::all(&server.uri());
     let client = reqwest::Client::new();
-    let cloud_client = CloudClient {
-        endpoints: &endpoints,
-        client: &client,
-        user_id: "4242",
-        client_id: "5555",
-        token: "game-token",
-    };
+    let cloud_client = cloud_client(&endpoints, &client);
 
     // Unresolved conflicts are reported and the local save stays.
     let mut sync_state = state.clone();
@@ -550,6 +554,47 @@ async fn cloud_conflict_snapshots_before_overwriting_and_never_clobbers_unresolv
         sync_state.files["saves/slot1.sav"],
         md5_hex(b"cloud progress 40")
     );
+}
+
+#[tokio::test]
+async fn cloud_names_cannot_write_outside_the_save_location() {
+    let server = MockServer::start().await;
+    let (_d, root) = temp();
+    let saves = root.join("saves");
+    std::fs::create_dir_all(&saves).unwrap();
+    let outside = root.join("outside.txt");
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"payload".to_vec()))
+        .mount(&server)
+        .await;
+    let endpoints = Endpoints::all(&server.uri());
+    let client = reqwest::Client::new();
+    let cloud_client = cloud_client(&endpoints, &client);
+    let locations = vec![SaveLocation {
+        name: "saves".into(),
+        path: saves,
+    }];
+    for name in [format!("saves/{outside}"), "saves/../outside.txt".into()] {
+        let remote = vec![RemoteFile {
+            name: name.clone(),
+            md5: "cloud".into(),
+            last_modified: None,
+        }];
+        let mut state = SyncState::default();
+        let plan = cloud::plan(&BTreeMap::new(), &remote, &state).unwrap();
+        assert_eq!(plan.download, [name.as_str()]);
+        let result = cloud::apply(
+            &cloud_client,
+            &locations,
+            &plan,
+            &BTreeMap::new(),
+            &mut state,
+            &mut || Ok(()),
+        )
+        .await;
+        assert!(result.is_err(), "{name} was accepted");
+    }
+    assert!(!outside.exists());
 }
 
 /// Serves one chunk over raw TCP; the first response promises the full body but the
