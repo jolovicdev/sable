@@ -733,6 +733,37 @@ async fn zip_entries_do_not_follow_links_out_of_the_destination() {
 }
 
 #[tokio::test]
+async fn extraction_drops_setuid_setgid_and_sticky_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let dst = env.root.join("out");
+    let tgz = env.root.join("modes.tar.gz");
+    std::fs::write(&tgz, tar_gz(&[("from-tar", b"#!/bin/sh\n", 0o6755)])).unwrap();
+    sable_installer::extract::extract(&tgz, &dst, None)
+        .await
+        .unwrap();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file(
+        "from-zip",
+        zip::write::SimpleFileOptions::default().unix_permissions(0o4755),
+    )
+    .unwrap();
+    zip.write_all(b"#!/bin/sh\n").unwrap();
+    let zip_path = env.root.join("modes.zip");
+    std::fs::write(&zip_path, zip.finish().unwrap().into_inner()).unwrap();
+    sable_installer::extract::extract(&zip_path, &dst, None)
+        .await
+        .unwrap();
+    for name in ["from-tar", "from-zip"] {
+        let mode = std::fs::metadata(dst.join(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o755, "{name} has mode {mode:o}");
+    }
+}
+
+#[tokio::test]
 async fn archives_cannot_escape_the_destination() {
     let env = Env::new();
     let zip = zip_bytes(&[("../evil.txt", b"x")]);

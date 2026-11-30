@@ -13,9 +13,14 @@ fn invalid(path: &Utf8Path, err: impl std::fmt::Display) -> SableError {
     SableError::invalid(format!("cannot extract {path}: {err}"))
 }
 
+/// Permission bits kept from archives: read, write and execute, never setuid, setgid
+/// or sticky.
+const MODE_MASK: u32 = 0o777;
+
 fn unpack_tar(reader: impl Read, src: &Utf8Path, dst: &Utf8Path) -> Result<(), SableError> {
     let mut archive = tar::Archive::new(reader);
-    archive.set_preserve_permissions(true);
+    // Without preserved permissions the tar crate keeps only the 0o777 bits.
+    archive.set_preserve_permissions(false);
     archive.set_overwrite(true);
     archive.unpack(dst).map_err(|e| invalid(src, e))
 }
@@ -78,7 +83,7 @@ fn unpack_zip(
         std::io::copy(&mut entry, &mut File::create(&out)?)?;
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o7777))?;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & MODE_MASK))?;
         }
     }
     Ok(())
