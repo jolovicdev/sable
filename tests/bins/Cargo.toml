@@ -1,0 +1,10 @@
+[package]
+name = "sable-testbins"
+description = "Process behaviour simulators used by the Sable integration tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

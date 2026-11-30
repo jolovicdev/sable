@@ -1,0 +1,16 @@
+[package]
+name = "sable-shim"
+description = "Per-session process supervisor started by sabled"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+camino.workspace = true
+libc.workspace = true
+sable-ipc.workspace = true
+
+[lints]
+workspace = true
