@@ -491,6 +491,8 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
     use WizardMsg::*;
     let w = &mut app.wizard;
     match msg {
+        // An install still running keeps its state: its prompts and progress come here.
+        Open if w.task.is_some() && w.done.is_none() && w.error.is_none() => w.open = true,
         Open => {
             *w = WizardState {
                 open: true,

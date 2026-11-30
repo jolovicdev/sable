@@ -430,3 +430,38 @@ fn inspector_layer_stays_with_its_game() {
     assert!(app.inspector.patch.prefix_path.is_none());
     assert!(app.inspector.patch.is_empty());
 }
+
+fn install_prompt(task: &str) -> Message {
+    Message::Link(Link::Event(Box::new(Event::InstallPrompt(
+        sable_ipc::InstallPrompt {
+            task_id: task.into(),
+            prompt_id: "p1".into(),
+            message: "Insert disc 2".into(),
+            kind: sable_ipc::PromptKind::File,
+        },
+    ))))
+}
+
+fn start_install(app: &mut App) {
+    use sable_ui::panels::{WizardKind, WizardMsg};
+    let _ = update(app, Message::Wizard(WizardMsg::Open));
+    let _ = update(
+        app,
+        Message::Wizard(WizardMsg::Choose(WizardKind::InstallFile)),
+    );
+    let _ = update(
+        app,
+        Message::Wizard(WizardMsg::Started(Ok("install-1".into()))),
+    );
+}
+
+#[test]
+fn reopening_the_wizard_keeps_a_running_install() {
+    use sable_ui::panels::WizardMsg;
+    let mut app = App::new(Mode::Grid);
+    start_install(&mut app);
+    let _ = update(&mut app, Message::Wizard(WizardMsg::Open));
+    assert_eq!(app.wizard.task.as_deref(), Some("install-1"));
+    let _ = update(&mut app, install_prompt("install-1"));
+    assert!(app.wizard.prompt.is_some());
+}
