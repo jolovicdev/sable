@@ -4340,6 +4340,7 @@ name = "sable-ipc"
 version = "0.1.0"
 dependencies = [
  "camino",
+ "libc",
  "rmp-serde",
  "sable-core",
  "serde",

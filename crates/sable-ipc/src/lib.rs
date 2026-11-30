@@ -17,13 +17,16 @@ pub mod paths {
     }
 
     pub fn runtime_dir() -> Utf8PathBuf {
-        match non_empty_env("XDG_RUNTIME_DIR") {
+        runtime_dir_in(non_empty_env("XDG_RUNTIME_DIR"))
+    }
+
+    fn runtime_dir_in(xdg_runtime_dir: Option<String>) -> Utf8PathBuf {
+        match xdg_runtime_dir {
             Some(dir) => Utf8PathBuf::from(dir).join("sable"),
-            None => format!(
-                "/tmp/sable-{}",
-                non_empty_env("UID").unwrap_or_else(|| "user".into())
-            )
-            .into(),
+            // $UID is a shell variable that is usually not exported, so it cannot
+            // tell users apart here.
+            // SAFETY: getuid has no preconditions and cannot fail.
+            None => format!("/tmp/sable-{}", unsafe { libc::getuid() }).into(),
         }
     }
 
@@ -31,5 +34,19 @@ pub mod paths {
         non_empty_env("SABLE_SOCKET")
             .map(Utf8PathBuf::from)
             .unwrap_or_else(|| runtime_dir().join("sabled.sock"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn fallback_runtime_dir_belongs_to_the_real_user() {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            assert_eq!(super::runtime_dir_in(None), format!("/tmp/sable-{uid}"));
+            assert_eq!(
+                super::runtime_dir_in(Some("/run/user/7".into())),
+                "/run/user/7/sable"
+            );
+        }
     }
 }

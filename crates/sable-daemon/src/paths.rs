@@ -15,6 +15,22 @@ fn xdg(var: &str, home: &Utf8Path, fallback: &str) -> Utf8PathBuf {
         .unwrap_or_else(|| home.join(fallback))
 }
 
+/// Makes `dir`, which holds the control sockets, accessible to its owner only, and
+/// refuses one that belongs to someone else (the /tmp fallback is a predictable name).
+fn private_dir(dir: &Utf8Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(dir)?;
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    if !meta.is_dir() || meta.uid() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{dir} is not a directory owned by this user"),
+        ));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
 /// Filesystem locations used by the daemon, derived from XDG base directories.
 #[derive(Clone, Debug)]
 pub struct Paths {
@@ -85,6 +101,7 @@ impl Paths {
             self.state.join("sessions"),
             self.runtime.join("sessions"),
         ];
-        dirs.iter().try_for_each(std::fs::create_dir_all)
+        dirs.iter().try_for_each(std::fs::create_dir_all)?;
+        private_dir(&self.runtime)
     }
 }

@@ -13,6 +13,7 @@ client = ["dep:tokio"]
 
 [dependencies]
 camino.workspace = true
+libc.workspace = true
 rmp-serde.workspace = true
 sable-core.workspace = true
 serde.workspace = true
