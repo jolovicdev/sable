@@ -33,6 +33,7 @@ pub const ACCENT_DEFAULT: Color = hex(0x7AA2F7);
 pub const RUNNING: Color = hex(0x3ECF8E);
 pub const INSTALLING: Color = hex(0xF5A623);
 pub const ERROR: Color = hex(0xF25F5C);
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/dev.sable.Launcher.png");
 pub const SCRIM: Color = Color::from_rgba(0.02, 0.02, 0.03, 0.62);
 
 /// Body type scale. Hierarchy comes from weight and colour, not extra sizes.

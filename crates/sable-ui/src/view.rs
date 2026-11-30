@@ -248,10 +248,17 @@ fn top_bar(app: &App) -> Element<'_, Message> {
     } else {
         "Running".into()
     };
-    let brand = text("Sable")
-        .size(SIZE_WORDMARK)
-        .font(UI_SEMIBOLD)
-        .color(TEXT);
+    let brand = row![
+        image(image::Handle::from_bytes(APP_ICON_PNG))
+            .width(24)
+            .height(24),
+        text("Sable")
+            .size(SIZE_WORDMARK)
+            .font(UI_SEMIBOLD)
+            .color(TEXT),
+    ]
+    .align_y(Center)
+    .spacing(8);
     let navs = [
         ("All games".into(), Scope::All),
         ("Favorites".into(), Scope::Favorites),

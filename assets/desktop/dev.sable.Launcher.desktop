@@ -8,7 +8,7 @@ Icon=dev.sable.Launcher
 Terminal=false
 Categories=Game;
 Keywords=games;launcher;wine;proton;steam;gog;emulator;lutris;
-StartupWMClass=sable
+StartupWMClass=dev.sable.Launcher
 Actions=Deck;
 
 [Desktop Action Deck]
