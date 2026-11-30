@@ -22,13 +22,25 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Resolve version
         id: meta
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          tag="${{ inputs.tag || github.ref_name }}"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::release tags look like v1.2.3, got '$TAG'"
+            exit 1
+          fi
+          crate_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "${TAG#v}" != "$crate_version" ]; then
+            echo "::error::tag $TAG does not match the workspace version $crate_version"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev
@@ -46,7 +58,9 @@ jobs:
           cargo test -p sable-ui --lib --test state
 
       - name: Package release artifacts
-        run: bash tools/package-release.sh "${{ steps.meta.outputs.version }}" x86_64-unknown-linux-gnu
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: bash tools/package-release.sh "$VERSION" x86_64-unknown-linux-gnu
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
