@@ -20,6 +20,30 @@ fn unpack_tar(reader: impl Read, src: &Utf8Path, dst: &Utf8Path) -> Result<(), S
     archive.unpack(dst).map_err(|e| invalid(src, e))
 }
 
+/// Creates the directories `rel` names below `dst`. A symbolic link on the way, which
+/// an archive extracted earlier into `dst` may have left, must lead to a directory
+/// inside `dst`; otherwise writes would land wherever it points.
+fn create_dirs_inside(dst: &Utf8Path, rel: &Utf8Path, src: &Utf8Path) -> Result<(), SableError> {
+    let root = dst.canonicalize_utf8()?;
+    let mut path = dst.to_path_buf();
+    for part in rel.components() {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let inside = path
+                    .canonicalize_utf8()
+                    .is_ok_and(|p| p.starts_with(&root) && p.is_dir());
+                if !inside {
+                    return Err(invalid(src, format!("{rel} leads through the link {path}")));
+                }
+            }
+            Ok(_) => {}
+            Err(_) => std::fs::create_dir(&path)?,
+        }
+    }
+    Ok(())
+}
+
 fn unpack_zip(
     reader: impl Read + Seek,
     src: &Utf8Path,
@@ -44,11 +68,12 @@ fn unpack_zip(
         };
         let out = dst.join(&rel);
         if entry.is_dir() {
-            std::fs::create_dir_all(&out)?;
+            create_dirs_inside(dst, &rel, src)?;
             continue;
         }
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent)?;
+        create_dirs_inside(dst, rel.parent().unwrap_or(Utf8Path::new("")), src)?;
+        if std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink()) {
+            std::fs::remove_file(&out)?;
         }
         std::io::copy(&mut entry, &mut File::create(&out)?)?;
         if let Some(mode) = entry.unix_mode() {

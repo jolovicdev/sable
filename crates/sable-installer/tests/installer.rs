@@ -688,6 +688,50 @@ async fn gog_linux_installer_payload_is_extracted() {
     assert!(!dst.join("scripts").exists());
 }
 
+fn tar_with_symlinks(links: &[(&str, &Utf8Path)]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, target) in links {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_size(0);
+        h.set_mode(0o777);
+        builder
+            .append_link(&mut h, name, target.as_std_path())
+            .unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+#[tokio::test]
+async fn zip_entries_do_not_follow_links_out_of_the_destination() {
+    let env = Env::new();
+    let (dst, outside) = (env.root.join("out"), env.root.join("outside"));
+    std::fs::create_dir_all(dst.join("real")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let links = env.root.join("links.tar");
+    std::fs::write(
+        &links,
+        tar_with_symlinks(&[("escape", &outside), ("inner", Utf8Path::new("real"))]),
+    )
+    .unwrap();
+    sable_installer::extract::extract(&links, &dst, None)
+        .await
+        .unwrap();
+
+    let inner = env.root.join("inner.zip");
+    std::fs::write(&inner, zip_bytes(&[("inner/data.bin", b"ok")])).unwrap();
+    sable_installer::extract::extract(&inner, &dst, None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(dst.join("real/data.bin")).unwrap(), b"ok");
+
+    let escape = env.root.join("escape.zip");
+    std::fs::write(&escape, zip_bytes(&[("escape/pwned.txt", b"x")])).unwrap();
+    let res = sable_installer::extract::extract(&escape, &dst, None).await;
+    assert!(res.is_err());
+    assert!(!outside.join("pwned.txt").exists());
+}
+
 #[tokio::test]
 async fn archives_cannot_escape_the_destination() {
     let env = Env::new();
