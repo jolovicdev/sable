@@ -102,11 +102,57 @@ fn gog_zip_offset(path: &Utf8Path) -> Result<u64, SableError> {
     if let (Some(script), Some(mojo)) = (field("SCRIPT_SIZE="), field("filesizes=")) {
         return Ok(script + mojo);
     }
-    let data = std::fs::read(path)?;
-    data.windows(4)
-        .position(|w| w == b"PK\x03\x04")
-        .map(|p| p as u64)
+    find_bytes(BufReader::new(File::open(path)?), b"PK\x03\x04")?
         .ok_or_else(|| invalid(path, "no zip payload found in installer"))
+}
+
+/// Offset of the first occurrence of `needle` in `reader`, read in chunks.
+fn find_bytes(mut reader: impl Read, needle: &[u8]) -> Result<Option<u64>, SableError> {
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut window: Vec<u8> = Vec::with_capacity(chunk.len() + needle.len());
+    let mut base = 0u64;
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        window.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = window.windows(needle.len()).position(|w| w == needle) {
+            return Ok(Some(base + pos as u64));
+        }
+        // Keep the tail that could start a match spanning into the next chunk.
+        let keep = window.len().min(needle.len() - 1);
+        base += (window.len() - keep) as u64;
+        window.drain(..window.len() - keep);
+    }
+}
+
+/// The part of a file from `base` onwards, seen as a file of its own.
+struct Tail<R> {
+    inner: R,
+    base: u64,
+}
+
+impl<R: Read> Read for Tail<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for Tail<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let pos = match pos {
+            SeekFrom::Start(n) => SeekFrom::Start(self.base + n),
+            other => other,
+        };
+        let at = self.inner.seek(pos)?;
+        at.checked_sub(self.base).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before the start of the payload",
+            )
+        })
+    }
 }
 
 async fn run_tool(program: &str, args: &[&str], cwd: &Utf8Path) -> Result<(), SableError> {
@@ -165,16 +211,13 @@ pub async fn extract(
             ArchiveFormat::TarZst => unpack_tar(zstd::Decoder::new(file)?, &src, &dst),
             ArchiveFormat::Zip => unpack_zip(file, &src, &dst, None),
             ArchiveFormat::GogShell => {
-                let mut raw = File::open(&src)?;
-                raw.seek(SeekFrom::Start(gog_zip_offset(&src)?))?;
-                let mut payload = Vec::new();
-                raw.read_to_end(&mut payload)?;
-                unpack_zip(
-                    std::io::Cursor::new(payload),
-                    &src,
-                    &dst,
-                    Some("data/noarch"),
-                )
+                let base = gog_zip_offset(&src)?;
+                let mut payload = Tail {
+                    inner: BufReader::new(File::open(&src)?),
+                    base,
+                };
+                payload.seek(SeekFrom::Start(0))?;
+                unpack_zip(payload, &src, &dst, Some("data/noarch"))
             }
             ArchiveFormat::SevenZip | ArchiveFormat::Rar => Ok(()),
         }
@@ -202,4 +245,21 @@ pub async fn extract_inno(src: &Utf8Path, dst: &Utf8Path, gog: bool) -> Result<(
         std::fs::remove_dir(&app)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needles_are_found_across_chunk_boundaries() {
+        for at in [0usize, 1, 65_533, 65_535, 65_536, 200_000] {
+            let mut data = vec![0u8; at];
+            data.extend_from_slice(b"PK\x03\x04 rest");
+            let found = find_bytes(std::io::Cursor::new(data), b"PK\x03\x04").unwrap();
+            assert_eq!(found, Some(at as u64));
+        }
+        let none = find_bytes(std::io::Cursor::new(vec![b'P'; 100_000]), b"PK\x03\x04");
+        assert_eq!(none.unwrap(), None);
+    }
 }
