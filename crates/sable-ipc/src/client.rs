@@ -34,7 +34,10 @@ pub enum ClientError {
     Unexpected(String),
 }
 
-type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Response, SableError>>>>>;
+/// Callers waiting for a reply. `None` once the reader has stopped: nothing will
+/// answer a request sent after that, so `call` must fail instead of waiting.
+type Pending =
+    Arc<std::sync::Mutex<Option<HashMap<u64, oneshot::Sender<Result<Response, SableError>>>>>>;
 
 pub struct Client {
     writer: Mutex<OwnedWriteHalf>,
@@ -58,7 +61,7 @@ impl Client {
                 source,
             })?;
         let (mut reader, writer) = stream.into_split();
-        let pending: Pending = Arc::default();
+        let pending: Pending = Arc::new(std::sync::Mutex::new(Some(HashMap::new())));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let p = pending.clone();
         tokio::spawn(async move {
@@ -66,7 +69,7 @@ impl Client {
             {
                 match msg {
                     ServerMessage::Reply { id, result } => {
-                        if let Some(w) = p.lock().ok().and_then(|mut m| m.remove(&id)) {
+                        if let Some(w) = p.lock().ok().and_then(|mut m| m.as_mut()?.remove(&id)) {
                             let _ = w.send(result);
                         }
                     }
@@ -76,7 +79,7 @@ impl Client {
                 }
             }
             if let Ok(mut m) = p.lock() {
-                m.clear();
+                *m = None;
             }
         });
         Ok(Self {
@@ -116,13 +119,17 @@ impl Client {
         self.pending
             .lock()
             .map_err(|_| ClientError::Disconnected)?
+            .as_mut()
+            .ok_or(ClientError::Disconnected)?
             .insert(id, tx);
         let send = {
             let mut writer = self.writer.lock().await;
             async_io::write_message(&mut *writer, &ClientMessage { id, request }).await
         };
         if let Err(err) = send {
-            if let Ok(mut p) = self.pending.lock() {
+            if let Ok(mut p) = self.pending.lock()
+                && let Some(p) = p.as_mut()
+            {
                 p.remove(&id);
             }
             return Err(err.into());
@@ -208,4 +215,38 @@ fn spawn_daemon() -> Result<(), ClientError> {
         .spawn()
         .map(drop)
         .map_err(|err| ClientError::Spawn(format!("{bin}: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn calls_fail_once_the_reply_stream_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = Utf8PathBuf::from_path_buf(dir.path().join("s.sock")).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            while let Ok(Some(_)) = async_io::read_message::<ClientMessage, _>(&mut stream).await {
+                // A msgpack string where a ServerMessage is expected.
+                let body = [0xa3, b'n', b'e', b'w'];
+                stream.write_all(&4u32.to_be_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        });
+        let client = Client::connect(&sock).await.unwrap();
+        for _ in 0..2 {
+            let reply = tokio::time::timeout(Duration::from_secs(5), client.call(Request::Ping))
+                .await
+                .expect("call() hung");
+            assert!(matches!(reply, Err(ClientError::Disconnected)), "{reply:?}");
+        }
+        server.abort();
+    }
 }
