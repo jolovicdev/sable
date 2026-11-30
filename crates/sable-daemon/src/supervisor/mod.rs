@@ -3,7 +3,7 @@
 pub mod backend;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +42,9 @@ pub struct LiveSession {
     control: tokio::sync::Mutex<Option<OwnedWriteHalf>>,
     started_at_ms: AtomicI64,
     prefix: Option<Utf8PathBuf>,
+    /// Set by a stop that arrives before the shim can take it; `start` checks it
+    /// before each step that brings the game closer to running.
+    stop_requested: AtomicBool,
 }
 
 impl LiveSession {
@@ -60,7 +63,15 @@ impl LiveSession {
             control: tokio::sync::Mutex::new(None),
             started_at_ms: AtomicI64::new(session.started_at * 1000),
             prefix,
+            stop_requested: AtomicBool::new(false),
         })
+    }
+
+    fn check_stop(&self) -> Result<(), SableError> {
+        if self.stop_requested.load(Ordering::SeqCst) {
+            return Err(SableError::Cancelled);
+        }
+        Ok(())
     }
 
     pub fn info(&self) -> SessionInfo {
@@ -267,6 +278,7 @@ async fn begin(
     tokio::spawn(async move {
         let outcome = match start(&d, &live, prepared).await {
             Ok((reader, shim)) => supervise(&d, &live, reader, &shim).await,
+            Err(SableError::Cancelled) => Outcome::Failed("stopped before the game started".into()),
             Err(err) => Outcome::Failed(err.to_string()),
         };
         finalize(&d, &live, outcome).await;
@@ -392,6 +404,7 @@ async fn start(
         take_snapshot(daemon, live, &prepared.config, SnapshotTrigger::PreLaunch).await;
         sync_cloud(daemon, live, SnapshotTrigger::PreLaunch).await;
     }
+    live.check_stop()?;
     for (path, contents) in &prepared.temp_files {
         leases::temp_file(&daemon.db, live.id, path, contents).await?;
     }
@@ -409,6 +422,7 @@ async fn start(
         }
     }
 
+    live.check_stop()?;
     let control = daemon.paths.session_control(live.id);
     let shim = daemon
         .backend
@@ -462,6 +476,10 @@ async fn start(
         cgroup_dir: shim.cgroup_dir.clone(),
         shared_prefix: !partners.is_empty(),
     };
+    if let Err(err) = live.check_stop() {
+        daemon.backend.kill(&shim).await;
+        return Err(err);
+    }
     note(daemon, live, format!("launching {display}"));
     if !live.send(&DaemonToShim::Start(Box::new(launch))).await {
         daemon.backend.kill(&shim).await;
@@ -709,12 +727,16 @@ pub async fn stop_session(daemon: &Daemon, id: SessionId) -> Result<(), SableErr
 }
 
 async fn stop_live(daemon: &Daemon, live: &LiveSession) -> Result<(), SableError> {
+    live.stop_requested.store(true, Ordering::SeqCst);
     if live.send(&DaemonToShim::Stop { grace_ms: 5000 }).await {
         return Ok(());
     }
     let shim = lock(&live.runtime).shim.clone();
     if let Some(shim) = shim {
         daemon.backend.kill(&shim).await;
+        return Ok(());
+    }
+    if live.info().state == SessionState::Preparing {
         return Ok(());
     }
     Err(SableError::NotRunning {

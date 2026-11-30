@@ -318,3 +318,57 @@ async fn socket_activation_stays_out_of_games_and_survives_shutdown() {
         "the socket file systemd created must outlive the daemon"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_during_preparation_cancels_the_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut env = Env::new();
+    env.start_daemon();
+    let client = env.client().await;
+    let root = Utf8PathBuf::from_path_buf(env.root.clone()).unwrap();
+    let marker = root.join("launched");
+    let game = root.join("game.sh");
+    std::fs::write(&game, format!("#!/bin/sh\ntouch {marker}\n")).unwrap();
+    std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let slug = add_game(&client, "Slow Start", game, &[]).await;
+    client
+        .ack(Request::SetConfig {
+            scope: ConfigScopeRef::Game(slug.clone()),
+            patch: ConfigPatch {
+                pre_launch_cmd: Some(sable_core::config::HookCommand {
+                    program: "sleep".into(),
+                    args: vec!["1".into()],
+                    working_dir: None,
+                    timeout_ms: None,
+                }),
+                ..ConfigPatch::default()
+            },
+        })
+        .await
+        .unwrap();
+    let mut events = client
+        .subscribe(Subscription {
+            logs: LogFilter::None,
+        })
+        .await
+        .unwrap();
+    let info = client.launch(slug.clone(), None).await.unwrap();
+    assert_eq!(info.state, SessionState::Preparing);
+    client.ack(Request::Stop { game: slug }).await.unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(Event::Session(s)) = events.recv().await
+                && s.id == info.id
+                && s.state.is_terminal()
+            {
+                return s.state;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state, SessionState::Failed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!marker.exists(), "the game started after it was stopped");
+}
