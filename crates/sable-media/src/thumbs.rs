@@ -70,7 +70,12 @@ pub fn process(
     kind: MediaKind,
     out_dir: &Utf8Path,
 ) -> Result<Processed, SableError> {
-    let img = image::open(src).map_err(|e| invalid(src, e))?;
+    // Downloaded artwork has no reliable extension, so the format comes from the contents.
+    let img = image::ImageReader::open(src)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| invalid(src, e))?
+        .decode()
+        .map_err(|e| invalid(src, e))?;
     let shaped = match kind {
         MediaKind::Cover => cover_fit(&img, 600, 900),
         MediaKind::HeroBanner => fit_within(&img, 1920, 1080),

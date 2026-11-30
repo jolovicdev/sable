@@ -110,6 +110,40 @@ fn thumbnails_have_exact_shapes() {
 }
 
 #[tokio::test]
+async fn fetched_store_covers_are_processed() {
+    let server = MockServer::start().await;
+    let mut png = std::io::Cursor::new(Vec::new());
+    solid(60, 90, [200, 30, 30])
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    Mock::given(path("/cover.png"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(png.into_inner()))
+        .mount(&server)
+        .await;
+    let (_d, root) = temp();
+    let client = reqwest::Client::new();
+    let fetcher = Fetcher {
+        client: &client,
+        steamgriddb_api: server.uri(),
+        steamgriddb_key: None,
+        steam_cdn: server.uri(),
+    };
+    let got = fetcher
+        .fetch(
+            &ArtworkQuery {
+                title: "Example".into(),
+                steam_appid: None,
+                store_cover: Some(format!("{}/cover.png", server.uri())),
+            },
+            &root,
+        )
+        .await;
+    assert_eq!(got.len(), 1);
+    let cover = thumbs::process(&got[0].1, MediaKind::Cover, &root.join("out")).unwrap();
+    assert_eq!((cover.width, cover.height), (600, 900));
+}
+
+#[tokio::test]
 async fn fetches_from_steam_cdn_and_steamgriddb() {
     let server = MockServer::start().await;
     let png = {
