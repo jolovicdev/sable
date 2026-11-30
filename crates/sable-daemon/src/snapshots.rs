@@ -131,6 +131,36 @@ pub fn create(
     }))
 }
 
+fn remove_any(path: &Utf8Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Puts `source` in place of `target`. The new copy is staged beside the target first,
+/// because `source` may be on another filesystem, and swapped in atomically; the old
+/// copy is deleted only once the new one is in place.
+fn replace_with(source: &Utf8Path, target: &Utf8Path) -> Result<(), SableError> {
+    ensure_parent(target)?;
+    let incoming = Utf8PathBuf::from(format!("{target}.sable-restore"));
+    remove_any(&incoming)?;
+    if std::fs::rename(source, &incoming).is_err() {
+        let copied = sable_installer::staging::merge_tree(source, &incoming);
+        if let Err(err) = copied {
+            let _ = remove_any(&incoming);
+            return Err(err);
+        }
+    }
+    if std::fs::symlink_metadata(target).is_err() {
+        return Ok(std::fs::rename(&incoming, target)?);
+    }
+    sable_installer::staging::rename_exchange(&incoming, target)?;
+    Ok(remove_any(&incoming)?)
+}
+
 pub fn restore_archive(snapshot: &SaveSnapshot) -> Result<Vec<Utf8PathBuf>, SableError> {
     let mut hasher = Sha256::new();
     std::io::copy(&mut File::open(&snapshot.archive_path)?, &mut hasher)?;
@@ -157,13 +187,7 @@ pub fn restore_archive(snapshot: &SaveSnapshot) -> Result<Vec<Utf8PathBuf>, Sabl
         if !source.exists() {
             continue;
         }
-        if target.is_dir() {
-            std::fs::remove_dir_all(target)?;
-        } else if target.exists() {
-            std::fs::remove_file(target)?;
-        }
-        ensure_parent(target)?;
-        std::fs::rename(&source, target)?;
+        replace_with(&source, target)?;
         restored.push(target.clone());
     }
     std::fs::remove_dir_all(&staging)?;
@@ -225,6 +249,34 @@ mod tests {
         );
         assert!(!saves.join("extra.dat").exists());
         assert_eq!(std::fs::read(&config).unwrap(), b"vsync=1");
+    }
+
+    /// Snapshots live under the build directory and saves under the system temp
+    /// directory, which are different filesystems wherever /tmp is a tmpfs.
+    #[test]
+    fn restore_onto_another_filesystem_replaces_the_saves() {
+        let target_dir = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let snaps = tempfile::tempdir_in(&target_dir).unwrap();
+        let snaps = Utf8PathBuf::from_path_buf(snaps.path().to_path_buf()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let saves = Utf8PathBuf::from_path_buf(tmp.path().join("saves")).unwrap();
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("slot1.sav"), b"level 3").unwrap();
+        let snap = create(
+            &snaps,
+            GameId::new(),
+            None,
+            SnapshotTrigger::Manual,
+            std::slice::from_ref(&saves),
+        )
+        .unwrap()
+        .unwrap();
+        std::fs::write(saves.join("slot1.sav"), b"level 4").unwrap();
+
+        assert_eq!(restore_archive(&snap).unwrap(), vec![saves.clone()]);
+        assert_eq!(std::fs::read(saves.join("slot1.sav")).unwrap(), b"level 3");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]
