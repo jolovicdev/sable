@@ -8,7 +8,7 @@ use sable_ipc::client::{Client, ClientError};
 use sable_ipc::{
     AddLocalGame, CheckStatus, ConfigScopeRef, Event, ImportSource, InstallPrompt, InstallRequest,
     InstallSource, LogFilter, LogLine, LogStream, Progress, PromptKind, Request, Response,
-    RuntimeInstall, Subscription,
+    RuntimeInstall, SessionInfo, Subscription,
 };
 
 type CliResult<T = ExitCode> = Result<T, Box<dyn std::error::Error>>;
@@ -429,29 +429,31 @@ fn json<T: serde::Serialize>(value: &T) -> CliResult {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn follow(client: &Client, session: SessionId) -> Result<Option<SessionState>, ClientError> {
+/// Streams a session's logs until it ends and returns its final record.
+async fn follow(client: &Client, session: &SessionInfo) -> Result<SessionInfo, ClientError> {
+    let id = session.id;
     let mut events = client
         .subscribe(Subscription {
-            logs: LogFilter::Session(session),
+            logs: LogFilter::Session(id),
         })
         .await?;
-    if !client
-        .status()
-        .await?
-        .sessions
-        .iter()
-        .any(|s| s.id == session)
-    {
-        return Ok(None);
+    if !client.status().await?.sessions.iter().any(|s| s.id == id) {
+        return client
+            .get_game(session.game_slug.clone())
+            .await?
+            .sessions
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| ClientError::Unexpected(format!("session {id} has no record")));
     }
     while let Some(event) = events.recv().await {
         match event {
-            Event::Log { session: s, lines } if s == session => lines.iter().for_each(print_line),
-            Event::LogDropped { session: s, count } if s == session => {
+            Event::Log { session: s, lines } if s == id => lines.iter().for_each(print_line),
+            Event::LogDropped { session: s, count } if s == id => {
                 eprintln!("[sable] {count} lines omitted from the live stream (see the log file)");
             }
-            Event::Session(info) if info.id == session && info.state.is_terminal() => {
-                return Ok(Some(info.state));
+            Event::Session(info) if info.id == id && info.state.is_terminal() => {
+                return Ok(info);
             }
             _ => {}
         }
@@ -459,11 +461,20 @@ async fn follow(client: &Client, session: SessionId) -> Result<Option<SessionSta
     Err(ClientError::Disconnected)
 }
 
-async fn maybe_wait(client: &Client, id: SessionId, wait: bool) -> CliResult {
-    if wait && follow(client, id).await? == Some(SessionState::Failed) {
-        return Ok(ExitCode::FAILURE);
+/// The game's own exit code, or failure when it did not exit normally.
+fn exit_status(session: &SessionInfo) -> ExitCode {
+    match (session.state, session.exit_code) {
+        (SessionState::Exited, Some(code)) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        (SessionState::Exited, None) if session.failure_reason.is_none() => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
     }
-    Ok(ExitCode::SUCCESS)
+}
+
+async fn maybe_wait(client: &Client, session: &SessionInfo, wait: bool) -> CliResult {
+    if !wait {
+        return Ok(ExitCode::SUCCESS);
+    }
+    Ok(exit_status(&follow(client, session).await?))
 }
 
 async fn cmd_wine(client: &Client, action: WineAction) -> CliResult {
@@ -509,7 +520,7 @@ async fn cmd_wine(client: &Client, action: WineAction) -> CliResult {
         "Started {name} for {} (session {})",
         info.game_title, info.id
     );
-    maybe_wait(client, info.id, wait).await
+    maybe_wait(client, &info, wait).await
 }
 
 async fn cmd_store(client: &Client, action: StoreAction) -> CliResult {
@@ -752,7 +763,7 @@ async fn run(cli: Cli) -> CliResult {
         Command::Launch { game, target, wait } => {
             let info = client.launch(game, target).await?;
             println!("Launched {} (session {})", info.game_title, info.id);
-            return maybe_wait(&client, info.id, wait).await;
+            return maybe_wait(&client, &info, wait).await;
         }
         Command::Stop { game } => {
             client.ack(Request::Stop { game: game.clone() }).await?;
@@ -800,7 +811,7 @@ async fn run(cli: Cli) -> CliResult {
             if f {
                 let (status, detail) = (client.status().await?, client.get_game(game).await?);
                 if let Some(live) = status.sessions.iter().find(|s| s.game_id == detail.game.id) {
-                    follow(&client, live.id).await?;
+                    follow(&client, live).await?;
                 }
             }
         }
@@ -1004,5 +1015,49 @@ mod tests {
         );
         assert_eq!(second.gamemode, Some(false));
         assert!(merge_patch(&second, "[1]").is_err());
+    }
+
+    fn session(state: SessionState, exit_code: Option<i32>, reason: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            id: SessionId::new(),
+            game_id: sable_core::GameId::new(),
+            kind: Default::default(),
+            game_slug: "game".into(),
+            game_title: "Game".into(),
+            state,
+            started_at: 0,
+            ended_at: Some(1),
+            duration_seconds: 1,
+            exit_code,
+            failure_reason: reason.map(str::to_string),
+            log_path: "/dev/null".into(),
+            pid: None,
+            cgroup_unit: None,
+        }
+    }
+
+    #[test]
+    fn waiting_reports_the_game_exit_status() {
+        let code = |s: &SessionInfo| format!("{:?}", exit_status(s));
+        assert_eq!(
+            code(&session(SessionState::Exited, Some(3), None)),
+            format!("{:?}", ExitCode::from(3))
+        );
+        assert_eq!(
+            code(&session(SessionState::Exited, Some(0), None)),
+            format!("{:?}", ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            code(&session(
+                SessionState::Exited,
+                None,
+                Some("terminated by signal 9")
+            )),
+            format!("{:?}", ExitCode::FAILURE)
+        );
+        assert_eq!(
+            code(&session(SessionState::Failed, None, Some("x"))),
+            format!("{:?}", ExitCode::FAILURE)
+        );
     }
 }
