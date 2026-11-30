@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/jolovicdev/sable"
+
+[workspace.dependencies]
+sable-core = { path = "crates/sable-core" }
+sable-db = { path = "crates/sable-db" }
+sable-ipc = { path = "crates/sable-ipc", default-features = false }
+
+clap = { version = "4", features = ["derive"] }
+camino = { version = "1", features = ["serde1"] }
+libc = "0.2"
+rmp-serde = "1"
+sha2 = "0.10"
+tar = "0.4"
+zstd = "0.13"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+inotify = "0.11"
+pelite = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+toml = "0.9"
+flate2 = "1"
+ash = "0.38"
+futures-util = "0.3"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = { version = "1", features = ["serde"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+disallowed_methods = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# Size-optimised profile for the supervision helper: `cargo build --profile shim -p sable-shim`.
+[profile.shim]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Hot paths of the UI stay fast in development builds.
+[profile.dev.package.nucleo]
+opt-level = 3
+
+[profile.dev.package.nucleo-matcher]
+opt-level = 3
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.image-webp]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
