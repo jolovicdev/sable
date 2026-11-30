@@ -536,3 +536,18 @@ fn deck_focus_only_reaches_switches_on_the_shown_tab() {
     assert_eq!(app.inspector.patch.hdr, None);
     assert!(app.inspector.patch.ntsync.is_some());
 }
+
+#[test]
+fn the_logs_tab_shows_the_latest_game_session() {
+    use sable_core::records::SessionKind;
+    let mut app = App::new(Mode::Grid);
+    let summary = game("Alpha", None);
+    let mut shown = detail("Alpha");
+    shown.game.id = summary.id;
+    let mut tool = session(&summary, 2_000);
+    tool.kind = SessionKind::Tool("winecfg".into());
+    let played = session(&summary, 1_000);
+    shown.sessions = vec![tool, played.clone()];
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(shown))));
+    assert_eq!(app.log_session().map(|s| s.id), Some(played.id));
+}

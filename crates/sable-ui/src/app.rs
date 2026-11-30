@@ -258,6 +258,16 @@ impl App {
             .map_or(0.0, |a| a.interpolate(0.0, 1.0, self.instant))
     }
 
+    /// The session whose log the Logs tab shows: the latest game session of the game
+    /// on screen.
+    pub fn log_session(&self) -> Option<&SessionInfo> {
+        self.detail
+            .as_ref()?
+            .sessions
+            .iter()
+            .find(|s| s.kind.is_game())
+    }
+
     pub fn running_session(&self, game: GameId) -> Option<&SessionInfo> {
         self.sessions
             .values()
@@ -503,10 +513,10 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Tab(tab) => {
             app.tab = tab;
             if tab == DetailTab::Logs
-                && let (Some(c), Some(d)) = (app.client.clone(), &app.detail)
-                && let Some(s) = d.sessions.iter().find(|s| s.kind.is_game())
+                && let Some(c) = app.client.clone()
+                && let Some(s) = app.log_session()
             {
-                let (slug, id) = (d.game.slug.clone(), s.id);
+                let (slug, id) = (s.game_slug.clone(), s.id);
                 return Task::perform(
                     async move { c.logs(slug, Some(id), 2000).await.map_err(err) },
                     move |r| Logs(id, r),

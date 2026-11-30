@@ -1016,7 +1016,7 @@ fn snapshots(app: &App) -> Element<'_, Message> {
 }
 
 fn logs(app: &App) -> Element<'_, Message> {
-    let Some(session) = app.detail.as_ref().and_then(|d| d.sessions.first()) else {
+    let Some(session) = app.log_session() else {
         return meta("No sessions yet").into();
     };
     let filter = app.log_filter.to_lowercase();

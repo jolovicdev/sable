@@ -196,9 +196,7 @@ pub fn update_inspector(app: &mut App, msg: InspectorMsg) -> Task<Message> {
             app.inspector.open = true;
             app.inspector.error = None;
             app.inspector.hints = app
-                .detail
-                .as_ref()
-                .and_then(|d| d.sessions.iter().find(|s| s.kind.is_game()))
+                .log_session()
                 .and_then(|s| app.logs.get(&s.id))
                 .map(|l| sable_core::diagnostics::crash_hints(l.iter().map(|x| x.text.as_str())))
                 .unwrap_or_default();
