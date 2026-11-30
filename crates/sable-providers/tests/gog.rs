@@ -73,6 +73,46 @@ fn temp() -> (tempfile::TempDir, Utf8PathBuf) {
 }
 
 #[tokio::test]
+async fn token_errors_do_not_reveal_codes_or_refresh_tokens() {
+    let server = MockServer::start().await;
+    Mock::given(path("/token"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    let endpoints = Endpoints::all(&server.uri());
+    let client = reqwest::Client::new();
+    let secrets = MemoryStore::default();
+    let expired = Credentials {
+        access_token: "old-access".into(),
+        refresh_token: "refresh-secret".into(),
+        user_id: "1".into(),
+        expires_at: 0,
+    };
+    secrets
+        .set(
+            "gog",
+            "credentials",
+            &serde_json::to_string(&expired).unwrap(),
+        )
+        .await
+        .unwrap();
+    let auth = GogAuth {
+        endpoints: &endpoints,
+        client: &client,
+        secrets: &secrets,
+    };
+    let refresh = auth.credentials().await.unwrap_err().to_string();
+    assert!(!refresh.contains("refresh-secret"), "{refresh}");
+    let exchange = auth
+        .exchange_code("code-secret")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!exchange.contains("code-secret"), "{exchange}");
+    assert!(exchange.contains("400"), "{exchange}");
+}
+
+#[tokio::test]
 async fn oauth_code_exchange_and_token_refresh() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

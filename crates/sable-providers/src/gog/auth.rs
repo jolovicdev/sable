@@ -4,7 +4,7 @@
 use sable_core::SableError;
 use serde::{Deserialize, Serialize};
 
-use super::{Endpoints, send_json};
+use super::{Endpoints, network};
 use crate::secrets::SecretStore;
 
 pub const CLIENT_ID: &str = "46899977096215655";
@@ -57,13 +57,20 @@ pub fn code_from_redirect(input: &str) -> String {
 }
 
 impl GogAuth<'_> {
+    /// The token endpoint takes the authorization code or refresh token in the query
+    /// string, so its errors are reported without the URL.
     async fn fetch_token(&self, params: &[(&str, &str)]) -> Result<TokenResponse, SableError> {
-        send_json(
-            self.client
-                .get(format!("{}/token", self.endpoints.auth))
-                .query(params),
-        )
-        .await
+        let redact = |e: reqwest::Error| network(e.without_url());
+        self.client
+            .get(format!("{}/token", self.endpoints.auth))
+            .query(params)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(redact)?
+            .json()
+            .await
+            .map_err(redact)
     }
 
     async fn token(&self, params: &[(&str, &str)]) -> Result<Credentials, SableError> {
