@@ -21,15 +21,23 @@ fn invalid(path: &Utf8Path, err: impl std::fmt::Display) -> SableError {
     SableError::invalid(format!("{path}: {err}"))
 }
 
+/// Crops to the target aspect ratio in source pixels, then resizes, so memory stays
+/// proportional to the source and output however extreme the aspect ratio.
 fn cover_fit(img: &DynamicImage, w: u32, h: u32) -> DynamicImage {
     let (iw, ih) = img.dimensions();
-    let scale = (w as f32 / iw as f32).max(h as f32 / ih as f32);
-    let (sw, sh) = (
-        ((iw as f32 * scale).ceil() as u32).max(w),
-        ((ih as f32 * scale).ceil() as u32).max(h),
-    );
-    img.resize_exact(sw, sh, FilterType::Lanczos3)
-        .crop_imm((sw - w) / 2, (sh - h) / 2, w, h)
+    let (cw, ch) = if u64::from(iw) * u64::from(h) > u64::from(ih) * u64::from(w) {
+        (
+            (u64::from(ih) * u64::from(w) / u64::from(h)).max(1) as u32,
+            ih,
+        )
+    } else {
+        (
+            iw,
+            (u64::from(iw) * u64::from(h) / u64::from(w)).max(1) as u32,
+        )
+    };
+    img.crop_imm((iw - cw) / 2, (ih - ch) / 2, cw, ch)
+        .resize_exact(w, h, FilterType::Lanczos3)
 }
 
 fn fit_within(img: &DynamicImage, w: u32, h: u32) -> DynamicImage {
