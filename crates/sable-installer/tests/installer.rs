@@ -195,6 +195,20 @@ exe = "$GAMEDIR/run"
     assert!(sable_installer::native::parse("name='x'\nrunner='gameboy'\n").is_err());
 }
 
+#[test]
+fn script_slugs_are_a_single_path_component() {
+    let lutris = lutris::compile_yaml(
+        "name: Escape\ngame_slug: ../escaped-from-library\nrunner: linux\nscript: {}\n",
+    )
+    .unwrap();
+    assert_eq!(lutris.slug, "escaped-from-library");
+    let native = sable_installer::native::parse(
+        "name = 'Escape'\nslug = '/home/someone/Documents'\nrunner = 'linux-native'\n",
+    )
+    .unwrap();
+    assert_eq!(native.slug, "home-someone-documents");
+}
+
 fn tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
         Vec::new(),

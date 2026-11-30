@@ -288,9 +288,7 @@ pub fn parse(text: &str) -> Result<InstallerPlan, NativeError> {
             .transpose()
     };
     Ok(InstallerPlan {
-        slug: raw
-            .slug
-            .unwrap_or_else(|| sable_core::text::slugify(&raw.name)),
+        slug: sable_core::text::slugify(raw.slug.as_deref().unwrap_or(&raw.name)),
         name: raw.name,
         version: raw.version,
         runner: raw.runner,

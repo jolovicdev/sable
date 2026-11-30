@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use sable_installer::plan::{FileSource, Step};
+use sable_installer::template::{Part, Template, Var};
 use sable_providers::itch::Itch;
 use sable_providers::secrets::MemoryStore;
 use sable_providers::store::{StoreInstall, StoreProvider};
@@ -74,5 +75,50 @@ async fn library_pages_and_install_plans_never_embed_the_key() {
         !serde_json::to_string(&*plan)
             .unwrap()
             .contains("secret-key")
+    );
+}
+
+#[tokio::test]
+async fn upload_filenames_cannot_leave_the_game_dir() {
+    let server = MockServer::start().await;
+    Mock::given(path("/games/1/uploads"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"uploads": [
+                {"id": 78, "filename": "../../.config/autostart/game.desktop", "traits": ["p_linux"]}
+            ]})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/uploads/78/download"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "https://cdn.itch.example/f"),
+        )
+        .mount(&server)
+        .await;
+    let secrets = MemoryStore::default();
+    let client = reqwest::Client::new();
+    let itch = Itch {
+        api: server.uri(),
+        client: &client,
+        secrets: &secrets,
+    };
+    itch.exchange_code("secret-key").await.unwrap();
+    let StoreInstall::Plan(plan) = itch.plan_install("1:10", "/games/x".into()).await.unwrap()
+    else {
+        panic!()
+    };
+    let FileSource::Url { filename, .. } = &plan.files[0].source else {
+        panic!()
+    };
+    assert_eq!(filename, "game.desktop");
+    let Step::CopyOrMerge { dst, .. } = &plan.steps[1] else {
+        panic!("{:?}", plan.steps[1])
+    };
+    assert_eq!(
+        dst,
+        &Template(vec![
+            Part::Var(Var::GameDir),
+            Part::Text("/game.desktop".into())
+        ])
     );
 }

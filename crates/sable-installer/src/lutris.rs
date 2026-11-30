@@ -513,11 +513,13 @@ fn compile_node(doc: &Node, fallback_slug: &str) -> Result<InstallerPlan, Compil
         .collect();
 
     let name = doc.str_at("name").unwrap_or(fallback_slug).to_string();
-    let slug = doc
-        .str_at("game_slug")
-        .or_else(|| doc.str_at("slug"))
-        .map(str::to_string)
-        .unwrap_or_else(|| sable_core::text::slugify(&name));
+    // The slug becomes a directory name under the library, so script-provided
+    // values are normalized the same way as titles.
+    let slug = sable_core::text::slugify(
+        doc.str_at("game_slug")
+            .or_else(|| doc.str_at("slug"))
+            .unwrap_or(&name),
+    );
     Ok(InstallerPlan {
         name,
         slug,

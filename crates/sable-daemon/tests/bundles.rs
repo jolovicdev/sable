@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::io::Write;
+
 use camino::Utf8PathBuf;
 use common::Env;
 use sable_core::{ConfigPatch, EnvOp};
@@ -128,4 +130,60 @@ async fn export_and_import_round_trip_with_files() {
             .unwrap()
             .contains("tux")
     );
+}
+
+fn append(tar: &mut tar::Builder<impl Write>, name: &str, data: &[u8]) {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, name, data).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_slug_cannot_name_a_foreign_directory() {
+    let mut env = Env::new();
+    let root = Utf8PathBuf::from_path_buf(env.root.clone()).unwrap();
+    env.extra_env = vec![("SABLE_LIBRARY_DIR".into(), root.join("library").to_string())];
+    env.start_daemon();
+    let client = env.client().await;
+
+    let victim = root.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("important.txt"), b"keep").unwrap();
+    let archive = root.join("hostile.sable");
+    let mut tar =
+        tar::Builder::new(zstd::Encoder::new(std::fs::File::create(&archive).unwrap(), 3).unwrap());
+    let meta = format!(
+        "format = 1\ntitle = \"Hostile\"\nslug = \"{victim}\"\nrunner = \"wine\"\n\
+         platform = \"windows\"\nplaytime_seconds = 0\nfavorite = false\nincludes_files = false\n"
+    );
+    append(&mut tar, "sable-game.toml", meta.as_bytes());
+    append(&mut tar, "config.json", b"{}");
+    tar.into_inner().unwrap().finish().unwrap();
+
+    let Response::Game(detail) = client
+        .call(Request::ImportArchive {
+            path: archive,
+            install_dir: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        !detail.game.slug.contains('/'),
+        "slug {:?}",
+        detail.game.slug
+    );
+    client
+        .call(Request::RemoveGame {
+            game: detail.game.slug.clone(),
+            delete_files: true,
+            keep_in_library: false,
+        })
+        .await
+        .unwrap();
+    assert!(victim.join("important.txt").exists());
 }

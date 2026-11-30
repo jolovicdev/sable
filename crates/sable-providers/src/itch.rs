@@ -144,6 +144,7 @@ impl StoreProvider for Itch<'_> {
                     message: "no Linux or Windows download".into(),
                 })?;
             let filename = json_str(upload, "filename")
+                .and_then(|f| Utf8Path::new(f).file_name())
                 .unwrap_or("download")
                 .to_string();
             let uid = upload["id"]

@@ -177,14 +177,15 @@ async fn import_unpacked(
     let runner: RunnerKind = meta.runner.parse().map_err(invalid)?;
     let now = unix_now();
     let mut game = Game::new(&meta.title, runner, &meta.platform, now);
-    game.slug = meta.slug.clone();
+    // Archives come from outside; the slug is joined into library and prefix paths.
+    game.slug = sable_core::text::slugify(&meta.slug);
     game.release_year = meta.release_year;
     game.playtime_seconds = meta.playtime_seconds;
     game.last_played_at = meta.last_played_at;
     game.favorite = meta.favorite;
     game.notes = meta.notes;
     if meta.includes_files {
-        let dest = install_dir.unwrap_or_else(|| daemon.paths.library().join(&meta.slug));
+        let dest = install_dir.unwrap_or_else(|| daemon.paths.library().join(&game.slug));
         if dest.exists() {
             return Err(SableError::AlreadyExists {
                 kind: "install directory".into(),
