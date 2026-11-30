@@ -193,3 +193,14 @@ fn a_stalled_daemon_can_reconnect() {
     let exit = shim.pump(Duration::from_secs(10));
     assert!(exit.is_some_and(|e| e.stopped_by_request));
 }
+
+#[test]
+fn games_start_with_default_signal_dispositions() {
+    let mut shim = Shim::spawn();
+    let out = shim.root.join("sigign");
+    shim.start(&format!("grep SigIgn /proc/self/status > {out}"), false);
+    shim.pump(Duration::from_secs(5));
+    let text = std::fs::read_to_string(&out).unwrap();
+    let mask = u64::from_str_radix(text.split_whitespace().nth(1).unwrap(), 16).unwrap();
+    assert_eq!(mask & (1 << (libc::SIGHUP - 1)), 0, "{text}");
+}

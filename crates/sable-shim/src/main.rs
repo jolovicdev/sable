@@ -203,8 +203,18 @@ fn wait_for<T>(
 }
 
 fn build_command(cmd: &ShimCommand, working_dir: Option<&Utf8Path>) -> Command {
+    use std::os::unix::process::CommandExt;
+
     let mut command = Command::new(&cmd.program);
     command.args(&cmd.args);
+    // Ignored signals stay ignored across exec; the shim ignores SIGHUP, its children must not.
+    // SAFETY: signal() is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            Ok(())
+        });
+    }
     if let Some(dir) = working_dir {
         command.current_dir(dir);
     }
