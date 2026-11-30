@@ -465,3 +465,17 @@ fn reopening_the_wizard_keeps_a_running_install() {
     let _ = update(&mut app, install_prompt("install-1"));
     assert!(app.wizard.prompt.is_some());
 }
+
+#[test]
+fn browsing_in_a_prompt_fills_its_answer() {
+    use sable_ui::panels::WizardMsg;
+    let mut app = App::new(Mode::Grid);
+    start_install(&mut app);
+    let _ = update(&mut app, install_prompt("install-1"));
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Picked(Some("/media/disc2.iso".into()))),
+    );
+    assert_eq!(app.wizard.answer, "/media/disc2.iso");
+    assert!(app.wizard.path.is_empty());
+}

@@ -523,6 +523,8 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
             };
             return wiz_task(pick_file(title), Picked);
         }
+        // Browse in a file or disc prompt answers the prompt.
+        Picked(Some(p)) if w.prompt.is_some() => w.answer = p,
         Picked(Some(p)) => {
             w.path = p.clone();
             if matches!(w.kind, WizardKind::AddLocal | WizardKind::Setup)
