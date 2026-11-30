@@ -414,6 +414,10 @@ impl InstallHost for DaemonHost {
     fn run_wine(&self, inv: WineInvocation) -> BoxFuture<'_, Result<(), SableError>> {
         Box::pin(self.run_wine_inner(inv))
     }
+
+    fn cancelled(&self) -> bool {
+        self.task.cancelled.load(Ordering::SeqCst)
+    }
 }
 
 async fn register(

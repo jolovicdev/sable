@@ -63,6 +63,11 @@ pub trait InstallHost: Send + Sync {
     ) -> BoxFuture<'_, Result<Utf8PathBuf, SableError>>;
     fn ensure_runtime(&self, runtime: &str) -> BoxFuture<'_, Result<(), SableError>>;
     fn run_wine(&self, inv: WineInvocation) -> BoxFuture<'_, Result<(), SableError>>;
+    /// Whether the install was cancelled. Polled while programs run and checked once
+    /// more before the result is moved into place.
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 pub struct ExecContext<'a> {
@@ -522,15 +527,25 @@ async fn run_steps(
                     Some(w) => p(w, vars)?,
                     None => vars.game_dir.clone(),
                 };
-                let status = tokio::process::Command::new(&prog)
+                let mut child = tokio::process::Command::new(&prog)
                     .args(render_args(args, vars).map_err(&f)?)
                     .envs(merge_env(&plan.env, env, vars).map_err(&f)?)
                     .current_dir(&cwd)
                     .stdin(std::process::Stdio::null())
                     .kill_on_drop(true)
-                    .status()
-                    .await
+                    .spawn()
                     .map_err(|e| f(e.to_string()))?;
+                let status = loop {
+                    tokio::select! {
+                        status = child.wait() => break status.map_err(|e| f(e.to_string()))?,
+                        () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                            if host.cancelled() {
+                                let _ = child.kill().await;
+                                return Err(SableError::Cancelled);
+                            }
+                        }
+                    }
+                };
                 if !status.success() {
                     return Err(f(format!("{prog} exited with {status}")));
                 }
@@ -632,6 +647,9 @@ pub async fn execute(
 
     let outcome = async {
         run_steps(plan, ctx, host, &staging, &mut vars).await?;
+        if host.cancelled() {
+            return Err(SableError::Cancelled);
+        }
         let staged = finalize_entry(plan, &vars)?;
         if let Some(exe) = &staged.executable
             && exe.starts_with(&staging.game_dir)

@@ -239,6 +239,7 @@ struct TestHost {
     steps: Mutex<Vec<String>>,
     choices: BTreeMap<String, String>,
     wine: Mutex<Vec<WineInvocation>>,
+    cancel_at: Option<Instant>,
 }
 
 impl InstallHost for TestHost {
@@ -290,6 +291,29 @@ impl InstallHost for TestHost {
         self.wine.lock().unwrap().push(inv);
         Box::pin(async { Ok(()) })
     }
+    fn cancelled(&self) -> bool {
+        self.cancel_at.is_some_and(|at| Instant::now() >= at)
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_a_program_stops_it_and_installs_nothing() {
+    let env = Env::new();
+    let plan = sable_installer::native::parse(
+        "name = 'Slow'\nrunner = 'linux-native'\n\
+         [[steps]]\naction = 'run'\nprogram = '/bin/sleep'\nargs = ['10']\n",
+    )
+    .unwrap();
+    let host = TestHost {
+        cancel_at: Some(Instant::now() + Duration::from_millis(300)),
+        ..TestHost::default()
+    };
+    let target = env.library.join("slow");
+    let started = Instant::now();
+    let result = exec::execute(&plan, &env.ctx(&target), &host).await;
+    assert!(matches!(result, Err(SableError::Cancelled)), "{result:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!target.exists());
 }
 
 struct Env {
