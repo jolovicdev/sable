@@ -1,0 +1,21 @@
+id = "gzdoom"
+display_name = "GZDoom"
+platforms = ["doom"]
+rom_extensions = ["wad", "pk3", "ipk3", "pk7"]
+
+[discovery]
+binaries = ["gzdoom"]
+flatpak = "org.zdoom.GZDoom"
+appimage = ["gzdoom*.AppImage"]
+
+[[options]]
+key = "files"
+label = "Additional mod file"
+kind = "path"
+
+[[args]]
+value = ["-iwad", "{rom}"]
+
+[[args]]
+value = ["-file", "{option.files}"]
+when = { option = "files", set = true }

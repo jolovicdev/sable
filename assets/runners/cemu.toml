@@ -1,0 +1,22 @@
+id = "cemu"
+display_name = "Cemu"
+platforms = ["wiiu"]
+rom_extensions = ["wud", "wux", "wua", "rpx", "elf"]
+
+[discovery]
+binaries = ["cemu", "Cemu"]
+flatpak = "info.cemu.Cemu"
+appimage = ["Cemu*.AppImage"]
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-f"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["-g", "{rom}"]

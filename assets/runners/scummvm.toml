@@ -1,0 +1,31 @@
+id = "scummvm"
+display_name = "ScummVM"
+platforms = ["scummvm"]
+rom_extensions = []
+
+[discovery]
+binaries = ["scummvm"]
+flatpak = "org.scummvm.ScummVM"
+appimage = ["scummvm*.AppImage"]
+
+[[options]]
+key = "game_id"
+label = "ScummVM game ID"
+kind = "string"
+required = true
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-f"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["--path={rom}"]
+
+[[args]]
+value = ["{option.game_id}"]

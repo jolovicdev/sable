@@ -1,0 +1,31 @@
+id = "retroarch"
+display_name = "RetroArch"
+platforms = ["nes", "snes", "n64", "gb", "gba", "genesis", "psx", "arcade", "pce", "neogeo"]
+rom_extensions = ["nes", "sfc", "smc", "z64", "n64", "v64", "gb", "gbc", "gba", "md", "gen", "bin", "cue", "chd", "pce", "zip", "7z"]
+
+[discovery]
+binaries = ["retroarch"]
+flatpak = "org.libretro.RetroArch"
+appimage = ["RetroArch*.AppImage"]
+
+[[options]]
+key = "core"
+label = "Libretro core"
+kind = "string"
+default = "snes9x_libretro.so"
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-L", "{option.core}"]
+
+[[args]]
+value = ["-f"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["{rom}"]

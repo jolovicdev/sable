@@ -1,0 +1,25 @@
+id = "duckstation"
+display_name = "DuckStation"
+platforms = ["psx"]
+rom_extensions = ["cue", "bin", "chd", "iso", "img", "ecm", "mds", "pbp", "m3u", "exe", "psexe"]
+
+[discovery]
+binaries = ["duckstation-qt", "duckstation"]
+flatpak = "org.duckstation.DuckStation"
+appimage = ["DuckStation*.AppImage"]
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-batch"]
+
+[[args]]
+value = ["-fullscreen"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["--", "{rom}"]

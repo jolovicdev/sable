@@ -12,6 +12,8 @@ repository = "https://github.com/jolovicdev/sable"
 [workspace.dependencies]
 sable-core = { path = "crates/sable-core" }
 sable-db = { path = "crates/sable-db" }
+sable-wine = { path = "crates/sable-wine" }
+sable-runners = { path = "crates/sable-runners" }
 sable-ipc = { path = "crates/sable-ipc", default-features = false }
 
 clap = { version = "4", features = ["derive"] }

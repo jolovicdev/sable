@@ -1,0 +1,22 @@
+id = "ryujinx"
+display_name = "Ryujinx"
+platforms = ["switch"]
+rom_extensions = ["nsp", "xci", "nca", "nro", "nso"]
+
+[discovery]
+binaries = ["Ryujinx", "ryujinx"]
+flatpak = "org.ryujinx.Ryujinx"
+appimage = ["Ryujinx*.AppImage"]
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["--fullscreen"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["{rom}"]

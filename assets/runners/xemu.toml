@@ -1,0 +1,22 @@
+id = "xemu"
+display_name = "xemu"
+platforms = ["xbox"]
+rom_extensions = ["iso", "xiso"]
+
+[discovery]
+binaries = ["xemu"]
+flatpak = "app.xemu.xemu"
+appimage = ["xemu*.AppImage"]
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-full-screen"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["-dvd_path", "{rom}"]

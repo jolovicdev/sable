@@ -1,0 +1,26 @@
+WINE REGISTRY Version 2
+;; All keys relative to \\Machine
+
+#arch=win64
+
+[Software\\Classes\\CLSID\\{0002DF01-0000-0000-C000-000000000046}\\DefaultIcon] 1795610932
+#time=1dd7cdb530efc88
+@=str(2):"C:\\Program Files\\Internet Explorer\\iexplore.exe,1"
+
+[Software\\Microsoft\\Windows NT\\CurrentVersion] 1795610932
+#time=1dd7cdb530efc88
+"InstallDate"=dword:6560f300
+"InstallTime"=hex(b):00,58,31,9e,a2,1b,da,01
+"Multi"=str(7):"first\0second\0"
+
+[System\\CurrentControlSet\\Control\\Session Manager\\Environment] 1795610932
+#time=1dd7cdb530efc88
+"PATH"=str(2):"%SystemRoot%\\system32;%SystemRoot%"
+
+[System\\ControlSet001\\Control\\MediaProperties] 1795610932
+#time=1dd7cdb530efc88
+#class="DeviceClass"
+"FilterData"=hex:02,00,00,00,00,00,60,00,02,00,00,00,00,00,00,00,30,70,69,33,\
+  00,00,00,00,00,00,00,00,01,00,00,00,00,00,00,00,00,00,00,00,30,74,79,33,00,\
+  00,00,00
+"SymbolicLinkValue"=hex(6):5c,00,52,00,65,00,67,00

@@ -1,0 +1,22 @@
+id = "azahar"
+display_name = "Azahar"
+platforms = ["3ds"]
+rom_extensions = ["3ds", "3dsx", "cci", "cxi", "app", "elf", "axf"]
+
+[discovery]
+binaries = ["azahar"]
+flatpak = "org.azahar_emu.Azahar"
+appimage = ["azahar*.AppImage"]
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-f"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["{rom}"]

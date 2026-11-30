@@ -1,0 +1,31 @@
+id = "vita3k"
+display_name = "Vita3K"
+platforms = ["psvita"]
+rom_extensions = ["vpk", "zip", "pkg"]
+
+[discovery]
+binaries = ["Vita3K", "vita3k"]
+appimage = ["Vita3K*.AppImage"]
+
+[[options]]
+key = "title_id"
+label = "Installed title ID"
+kind = "string"
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-F"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["-r", "{option.title_id}"]
+when = { option = "title_id", set = true }
+
+[[args]]
+value = ["{rom}"]
+when = { option = "title_id", set = false }

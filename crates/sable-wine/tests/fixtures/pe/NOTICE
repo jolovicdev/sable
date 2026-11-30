@@ -1,0 +1,4 @@
+whoami-x64.exe and hh-x86.exe are unmodified binaries from the Wine
+project (https://www.winehq.org), distributed under the GNU Lesser General
+Public License version 2.1 or later. They are used only as PE parsing
+fixtures.

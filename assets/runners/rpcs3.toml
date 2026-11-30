@@ -1,0 +1,22 @@
+id = "rpcs3"
+display_name = "RPCS3"
+platforms = ["ps3"]
+rom_extensions = ["bin", "self", "elf", "iso", "pkg"]
+
+[discovery]
+binaries = ["rpcs3"]
+flatpak = "net.rpcs3.RPCS3"
+appimage = ["rpcs3*.AppImage"]
+
+[[options]]
+key = "nogui"
+label = "Run without the RPCS3 game list"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["--no-gui"]
+when = { option = "nogui", equals = true }
+
+[[args]]
+value = ["{rom}"]

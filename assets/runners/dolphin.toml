@@ -1,0 +1,32 @@
+id = "dolphin"
+display_name = "Dolphin"
+platforms = ["gc", "wii"]
+rom_extensions = ["iso", "gcm", "ciso", "gcz", "wbfs", "rvz", "wia", "wad", "dol", "elf"]
+
+[discovery]
+binaries = ["dolphin-emu"]
+flatpak = "org.DolphinEmu.dolphin-emu"
+appimage = ["Dolphin*.AppImage"]
+
+[[options]]
+key = "batch"
+label = "Exit Dolphin when the game stops"
+kind = "bool"
+default = true
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-b"]
+when = { option = "batch", equals = true }
+
+[[args]]
+value = ["--config", "Dolphin.Display.Fullscreen=True"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["-e", "{rom}"]

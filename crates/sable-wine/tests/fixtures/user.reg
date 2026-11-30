@@ -1,0 +1,28 @@
+WINE REGISTRY Version 2
+;; All keys relative to \\User\\S-1-5-21-0-0-0-1000
+
+#arch=win64
+
+[Console] 1795914320
+#time=1dd7f9db49a84bc
+"CloseOnExit"=dword:00000001
+"FaceName"="Consolas"
+
+[Control Panel\\Desktop] 1795914320
+#time=1dd7f9db49a84bc
+"LogPixels"=dword:00000060
+"Wallpaper"=""
+@="default"
+
+[Software\\Valve\\Game "Quoted" Key] 1795914320
+#time=1dd7f9db49a84bc
+"Path"="C:\\Program Files (x86)\\Game\\\"bin\""
+"Unicode"="caf\x00e9"
+
+[Software\\Wine\\Drivers] 1795914320
+#time=1dd7f9db49a84bc
+"Audio"="pulse"
+
+[Software\\Wine\\X11 Driver] 1795914320
+#time=1dd7f9db49a84bc
+"Decorated"="Y"

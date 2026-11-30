@@ -1,0 +1,25 @@
+id = "mame"
+display_name = "MAME"
+platforms = ["arcade"]
+rom_extensions = ["zip", "7z", "chd"]
+
+[discovery]
+binaries = ["mame"]
+flatpak = "org.mamedev.MAME"
+appimage = ["mame*.AppImage"]
+
+[[options]]
+key = "windowed"
+label = "Run in a window"
+kind = "bool"
+default = false
+
+[[args]]
+value = ["-rompath", "{rom_dir}"]
+
+[[args]]
+value = ["-window"]
+when = { option = "windowed", equals = true }
+
+[[args]]
+value = ["{rom_stem}"]

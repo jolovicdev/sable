@@ -1,0 +1,35 @@
+id = "pcsx2"
+display_name = "PCSX2"
+platforms = ["ps2"]
+rom_extensions = ["iso", "bin", "chd", "cso", "zso", "gz", "elf", "irx"]
+
+[discovery]
+binaries = ["pcsx2-qt", "pcsx2"]
+flatpak = "net.pcsx2.PCSX2"
+appimage = ["pcsx2*.AppImage"]
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[options]]
+key = "nogui"
+label = "Hide the PCSX2 window chrome"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-batch"]
+
+[[args]]
+value = ["-fullscreen"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["-nogui"]
+when = { option = "nogui", equals = true }
+
+[[args]]
+value = ["--", "{rom}"]

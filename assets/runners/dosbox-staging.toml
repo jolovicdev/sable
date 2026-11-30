@@ -1,0 +1,41 @@
+id = "dosbox-staging"
+display_name = "DOSBox Staging"
+platforms = ["dos"]
+rom_extensions = ["exe", "com", "bat", "conf"]
+
+[discovery]
+binaries = ["dosbox-staging", "dosbox"]
+flatpak = "io.github.dosbox-staging"
+appimage = ["dosbox-staging*.AppImage"]
+
+[[options]]
+key = "config"
+label = "Extra configuration file"
+kind = "path"
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[options]]
+key = "exit"
+label = "Exit DOSBox when the program ends"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-conf", "{option.config}"]
+when = { option = "config", set = true }
+
+[[args]]
+value = ["-fullscreen"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["-exit"]
+when = { option = "exit", equals = true }
+
+[[args]]
+value = ["{rom}"]

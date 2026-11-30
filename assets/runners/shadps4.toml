@@ -1,0 +1,22 @@
+id = "shadps4"
+display_name = "shadPS4"
+platforms = ["ps4"]
+rom_extensions = ["bin", "elf", "pkg"]
+
+[discovery]
+binaries = ["shadps4", "shadPS4"]
+flatpak = "net.shadps4.shadPS4"
+appimage = ["shadPS4*.AppImage", "Shadps4*.AppImage"]
+
+[[options]]
+key = "fullscreen"
+label = "Fullscreen"
+kind = "bool"
+default = true
+
+[[args]]
+value = ["-f", "true"]
+when = { option = "fullscreen", equals = true }
+
+[[args]]
+value = ["-g", "{rom}"]

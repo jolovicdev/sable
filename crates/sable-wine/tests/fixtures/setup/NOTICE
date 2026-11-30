@@ -1,0 +1,5 @@
+setup_sable_test_quest_1.0.exe is built by makensis from quest.nsi. It packages
+pe/hh-x86.exe and pe/whoami-x64.exe (see pe/NOTICE) and installs silently.
+
+lnk/game.lnk and lnk/uninstall.lnk are the Start Menu shortcuts Wine (GE-Proton
+11-15) created when that installer ran.
