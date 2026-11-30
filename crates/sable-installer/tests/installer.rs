@@ -1,0 +1,536 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use camino::{Utf8Path, Utf8PathBuf};
+use sable_core::{SableError, TxId};
+use sable_installer::cache::DownloadCache;
+use sable_installer::exec::{
+    self, BoxFuture, ExecContext, InstallHost, WineAction, WineInvocation,
+};
+use sable_installer::lutris;
+use sable_installer::plan::{ArchiveFormat, FileSource, Step};
+use sable_installer::template::{Part, Template, Var};
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/tests/fixtures/lutris/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+#[test]
+fn valid_lutris_scripts_compile() {
+    let wine = lutris::compile_yaml(&fixture("wine-setup.yml")).unwrap();
+    assert_eq!(wine.runner, "proton-umu");
+    assert_eq!(wine.slug, "example-wine-game");
+    assert_eq!(wine.env["DXVK_ASYNC"], "1");
+    assert_eq!(wine.game.args, ["-skipintro", "-windowed"]);
+    assert!(matches!(wine.steps[0], Step::FetchUrl { ref file } if file == "setup"));
+    match &wine.steps[2] {
+        Step::WineExec {
+            executable, args, ..
+        } => {
+            assert_eq!(executable.files().collect::<Vec<_>>(), ["setup"]);
+            assert_eq!(args.len(), 2);
+            assert_eq!(args[1], Template::literal("/DIR=C:\\Games\\Example"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        matches!(&wine.steps[3], Step::Winetricks { verbs, .. } if verbs == &["vcrun2019", "d3dcompiler_47"])
+    );
+    assert!(
+        matches!(&wine.steps[4], Step::PatchWineRegistry { name, .. } if name == "VideoMemorySize")
+    );
+
+    let gog = lutris::compile_yaml(&fixture("gog-windows.yml")).unwrap();
+    assert!(
+        matches!(&gog.files[0].source, FileSource::UserProvided { prompt } if prompt.starts_with("Select the GOG installer"))
+    );
+    assert!(matches!(
+        gog.steps.last().unwrap(),
+        Step::ExtractInnoSetup { gog: true, .. }
+    ));
+
+    let native = lutris::compile_yaml(&fixture("linux-native.yml")).unwrap();
+    assert_eq!(native.runner, "linux-native");
+    assert!(
+        matches!(&native.files[0].source, FileSource::Url { filename, .. } if filename == "example-native-1.2.tar.gz")
+    );
+
+    let scummvm = lutris::compile_yaml(&fixture("scummvm.yml")).unwrap();
+    assert_eq!(scummvm.runner, "emulator:scummvm");
+    assert_eq!(scummvm.game.options["game_id"], "sky");
+    assert!(
+        matches!(&scummvm.files[0].source, FileSource::Url { filename, .. } if filename == "bass-cd-1.2.zip")
+    );
+
+    let menu = lutris::compile_yaml(&fixture("input-menu.yml")).unwrap();
+    assert_eq!(menu.inputs(), ["LANG"]);
+
+    let dos = lutris::compile_yaml(&fixture("dosbox.yml")).unwrap();
+    assert_eq!(dos.runner, "emulator:dosbox-staging");
+    assert!(matches!(
+        dos.steps[1],
+        Step::ExtractArchive {
+            format: Some(ArchiveFormat::Zip),
+            ..
+        }
+    ));
+    assert_eq!(
+        dos.game.exe,
+        Some(Template(vec![
+            Part::Var(Var::GameDir),
+            Part::Text("/DOOM.EXE".into())
+        ]))
+    );
+}
+
+#[test]
+fn malformed_scripts_fail_fast_with_line_numbers() {
+    let cases = [
+        (
+            "broken-unknown-directive.yml",
+            9,
+            "unknown installer directive \"teleport\"",
+        ),
+        (
+            "broken-undefined-variable.yml",
+            8,
+            "$INPUT_LANGUAGE refers to an undefined input menu",
+        ),
+        (
+            "broken-missing-key.yml",
+            7,
+            "wineexec requires \"executable\"",
+        ),
+        ("broken-shell-command.yml", 7, "shell commands"),
+    ];
+    for (name, line, message) in cases {
+        let text = fixture(name);
+        let start = Instant::now();
+        let err = lutris::compile_yaml(&text).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "{name} took {elapsed:?}"
+        );
+        assert_eq!(err.line, line, "{name}: {err}");
+        assert!(err.message.contains(message), "{name}: {err}");
+    }
+    let yaml_err = lutris::compile_yaml("name: x\nrunner: [linux\n").unwrap_err();
+    assert!(yaml_err.line >= 2, "{yaml_err}");
+}
+
+#[test]
+fn api_responses_compile_each_installer() {
+    let json = serde_json::json!({
+        "count": 2,
+        "results": [
+            {"name": "A", "game_slug": "a", "version": "x", "runner": "linux",
+             "script": {"game": {"exe": "$GAMEDIR/a"}, "installer": [{"mkdir": "$GAMEDIR/a"}]}},
+            {"name": "B", "game_slug": "b", "version": "y", "runner": "amiga", "script": {}}
+        ]
+    });
+    let plans = lutris::compile_api_response(&json);
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].as_ref().unwrap().slug, "a");
+    assert!(
+        plans[1]
+            .as_ref()
+            .unwrap_err()
+            .message
+            .contains("unsupported runner")
+    );
+}
+
+#[test]
+fn native_toml_installers_parse_and_validate() {
+    let plan = sable_installer::native::parse(
+        r#"
+name = "Native Example"
+runner = "linux-native"
+
+[[files]]
+id = "data"
+url = "https://example.com/data.tar.zst"
+sha256 = "ABCDEF"
+
+[[steps]]
+action = "choice"
+id = "edition"
+options = [{ value = "std", label = "Standard" }, { value = "dlx", label = "Deluxe" }]
+
+[[steps]]
+action = "extract"
+src = "$data"
+
+[[steps]]
+action = "write_ini"
+path = "$GAMEDIR/cfg.ini"
+data = { Main = { Edition = "$INPUT_edition" } }
+
+[game]
+exe = "$GAMEDIR/run"
+"#,
+    )
+    .unwrap();
+    assert_eq!(plan.slug, "native-example");
+    assert!(matches!(&plan.steps[1], Step::VerifyHash { sha256, .. } if sha256 == "abcdef"));
+    assert!(matches!(
+        &plan.steps[3],
+        Step::ExtractArchive { format: None, .. }
+    ));
+    let bad = sable_installer::native::parse(
+        "name='x'\nrunner='linux-native'\n[[steps]]\naction='mkdir'\npath='$NOPE'\n",
+    );
+    assert!(bad.unwrap_err().0.contains("step 1"));
+    assert!(sable_installer::native::parse("name='x'\nrunner='gameboy'\n").is_err());
+}
+
+fn tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for (name, data, mode) in entries {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(*mode);
+        h.set_cksum();
+        builder.append_data(&mut h, name, *data).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data) in entries {
+        w.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+#[derive(Default)]
+struct TestHost {
+    steps: Mutex<Vec<String>>,
+    choices: BTreeMap<String, String>,
+    wine: Mutex<Vec<WineInvocation>>,
+}
+
+impl InstallHost for TestHost {
+    fn step_started(
+        &self,
+        index: usize,
+        total: usize,
+        label: &str,
+    ) -> BoxFuture<'_, Result<(), SableError>> {
+        self.steps
+            .lock()
+            .unwrap()
+            .push(format!("{}/{total} {label}", index + 1));
+        Box::pin(async { Ok(()) })
+    }
+    fn download_progress(&self, _: &str, _: u64, _: Option<u64>) {}
+    fn choose(
+        &self,
+        id: &str,
+        _: &str,
+        _: &[(String, String)],
+        preselect: Option<&str>,
+    ) -> BoxFuture<'_, Result<String, SableError>> {
+        let answer = self
+            .choices
+            .get(id)
+            .cloned()
+            .or(preselect.map(str::to_string));
+        Box::pin(async move { answer.ok_or(SableError::Cancelled) })
+    }
+    fn provide_file(&self, _: &str, _: &str) -> BoxFuture<'_, Result<Utf8PathBuf, SableError>> {
+        Box::pin(async { Err(SableError::Cancelled) })
+    }
+    fn provide_disc(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> BoxFuture<'_, Result<Utf8PathBuf, SableError>> {
+        Box::pin(async { Err(SableError::Cancelled) })
+    }
+    fn ensure_runtime(&self, _: &str) -> BoxFuture<'_, Result<(), SableError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn run_wine(&self, inv: WineInvocation) -> BoxFuture<'_, Result<(), SableError>> {
+        if inv.action == WineAction::Boot {
+            std::fs::create_dir_all(inv.prefix.join("drive_c")).unwrap();
+            std::fs::write(inv.prefix.join("user.reg"), "WINE REGISTRY Version 2\n\n").unwrap();
+        }
+        self.wine.lock().unwrap().push(inv);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    root: Utf8PathBuf,
+    library: Utf8PathBuf,
+    home: Utf8PathBuf,
+    cache: DownloadCache,
+}
+
+impl Env {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let cache = DownloadCache::new(&root.join("cache")).unwrap();
+        Self {
+            _tmp: tmp,
+            library: root.join("library"),
+            home: root.join("home"),
+            root,
+            cache,
+        }
+    }
+
+    fn ctx<'a>(&'a self, target: &'a Utf8Path) -> ExecContext<'a> {
+        ExecContext {
+            tx: TxId::new(),
+            library: &self.library,
+            target,
+            cache: &self.cache,
+            home: &self.home,
+            resolution: (2560, 1440),
+            inputs: BTreeMap::new(),
+            provided_files: BTreeMap::new(),
+        }
+    }
+}
+
+const FAILING_PLAN: &str = r#"
+name = "Rollback"
+runner = "linux-native"
+
+[[files]]
+id = "data"
+url = "URL/game.tar.gz"
+
+[[steps]]
+action = "extract"
+src = "$data"
+
+[[steps]]
+action = "mkdir"
+path = "$GAMEDIR/saves"
+
+[[steps]]
+action = "run"
+program = "PROGRAM"
+
+[[steps]]
+action = "chmodx"
+path = "$GAMEDIR/game/run.sh"
+
+[game]
+exe = "$GAMEDIR/game/run.sh"
+"#;
+
+#[tokio::test]
+async fn failed_step_rolls_back_and_keeps_cached_download() {
+    let server = MockServer::start().await;
+    let archive = tar_gz(&[("game/run.sh", b"#!/bin/sh\necho hi\n", 0o644)]);
+    Mock::given(method("GET"))
+        .and(path("/game.tar.gz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let env = Env::new();
+    let target = env.root.join("library/rollback");
+    let failing = sable_installer::native::parse(
+        &FAILING_PLAN
+            .replace("URL", &server.uri())
+            .replace("PROGRAM", "/bin/false"),
+    )
+    .unwrap();
+    assert_eq!(failing.steps.len(), 5);
+    let host = TestHost::default();
+    let err = exec::execute(&failing, &env.ctx(&target), &host)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("step 4"), "{err}");
+    assert_eq!(host.steps.lock().unwrap().len(), 4);
+    assert!(!target.exists());
+    assert!(!env.root.join("library/.sable-staging").exists());
+    let (blob, _) = env
+        .cache
+        .lookup(&format!("{}/game.tar.gz", server.uri()))
+        .unwrap();
+    assert!(blob.is_file());
+
+    // The retry reuses the cached archive; the mock only allows one request.
+    let fixed = sable_installer::native::parse(
+        &FAILING_PLAN
+            .replace("URL", &server.uri())
+            .replace("PROGRAM", "/bin/true"),
+    )
+    .unwrap();
+    let installed = exec::execute(&fixed, &env.ctx(&target), &host)
+        .await
+        .unwrap();
+    assert_eq!(installed.executable.unwrap(), target.join("game/run.sh"));
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(target.join("game/run.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0o111);
+    assert!(target.join("saves").is_dir());
+    assert!(!env.root.join("library/.sable-staging").exists());
+}
+
+#[tokio::test]
+async fn lutris_script_with_input_menu_installs_end_to_end() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/data.zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(zip_bytes(&[("bin/game", b"ELF")])))
+        .mount(&server)
+        .await;
+    let script = fixture("input-menu.yml").replace("https://example.com", &server.uri());
+    let plan = lutris::compile_yaml(&script).unwrap();
+    let env = Env::new();
+    let target = env.root.join("library/language-picker");
+    let host = TestHost {
+        choices: BTreeMap::from([("LANG".to_string(), "de".to_string())]),
+        ..TestHost::default()
+    };
+    let installed = exec::execute(&plan, &env.ctx(&target), &host)
+        .await
+        .unwrap();
+    assert_eq!(installed.inputs["LANG"], "de");
+    assert_eq!(
+        std::fs::read_to_string(target.join("config/game.ini")).unwrap(),
+        "[General]\nLanguage=de\n"
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(target.join("config/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"language": "de", "fullscreen": true})
+    );
+}
+
+#[tokio::test]
+async fn wine_steps_render_paths_against_staging_and_patch_registry() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/downloads/example_setup.exe"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"MZ".to_vec()))
+        .mount(&server)
+        .await;
+    let script = fixture("wine-setup.yml").replace("https://example.com", &server.uri());
+    let mut plan = lutris::compile_yaml(&script).unwrap();
+    plan.game.exe = None;
+    let env = Env::new();
+    let target = env.root.join("library/example");
+    let host = TestHost::default();
+    let installed = exec::execute(&plan, &env.ctx(&target), &host)
+        .await
+        .unwrap();
+    let calls = host.wine.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].action, WineAction::Boot);
+    match &calls[1].action {
+        WineAction::Exec {
+            executable, args, ..
+        } => {
+            assert!(
+                executable
+                    .as_str()
+                    .ends_with("files/setup/example_setup.exe"),
+                "{executable}"
+            );
+            assert_eq!(args, &["/SILENT", "/DIR=C:\\Games\\Example"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(calls[1].env["DXVK_ASYNC"], "1");
+    assert_eq!(installed.prefix.unwrap(), target);
+    let reg = std::fs::read_to_string(target.join("user.reg")).unwrap();
+    assert!(reg.contains("[Software\\\\Wine\\\\Direct3D]"), "{reg}");
+    assert!(reg.contains("\"VideoMemorySize\"=\"8192\""), "{reg}");
+}
+
+#[tokio::test]
+async fn download_resumes_with_range_requests() {
+    let server = MockServer::start().await;
+    let body: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&body));
+    Mock::given(method("GET"))
+        .and(path("/big.bin"))
+        .and(header("range", "bytes=40000-"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 40000-99999/100000")
+                .set_body_bytes(body[40_000..].to_vec()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let env = Env::new();
+    let url = format!("{}/big.bin", server.uri());
+    let key = format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(url.as_bytes())
+    );
+    std::fs::write(env.root.join("cache/partial").join(&key), &body[..40_000]).unwrap();
+    let (blob, got) = env.cache.fetch(&url, Some(&sha), &|_, _| {}).await.unwrap();
+    assert_eq!(got, sha);
+    assert_eq!(std::fs::read(blob).unwrap(), body);
+    let wrong = env
+        .cache
+        .fetch(&url, Some(&"0".repeat(64)), &|_, _| {})
+        .await;
+    assert!(matches!(wrong, Err(SableError::Conflict { .. })));
+}
+
+#[tokio::test]
+async fn gog_linux_installer_payload_is_extracted() {
+    let env = Env::new();
+    let mut sh = b"#!/bin/sh\n# makeself stub\nexit 0\n".to_vec();
+    sh.extend(zip_bytes(&[
+        ("data/noarch/game/start.sh", b"#!/bin/sh\n"),
+        ("data/noarch/support/icon.png", b"PNG"),
+        ("scripts/config.lua", b"--"),
+    ]));
+    let installer = env.root.join("gog_game_1.0.sh");
+    std::fs::write(&installer, sh).unwrap();
+    let dst = env.root.join("out");
+    sable_installer::extract::extract(&installer, &dst, Some(ArchiveFormat::GogShell))
+        .await
+        .unwrap();
+    assert!(dst.join("game/start.sh").is_file());
+    assert!(dst.join("support/icon.png").is_file());
+    assert!(!dst.join("scripts").exists());
+}
+
+#[tokio::test]
+async fn archives_cannot_escape_the_destination() {
+    let env = Env::new();
+    let zip = zip_bytes(&[("../evil.txt", b"x")]);
+    let src = env.root.join("evil.zip");
+    std::fs::write(&src, zip).unwrap();
+    let res = sable_installer::extract::extract(&src, &env.root.join("out"), None).await;
+    assert!(res.is_err());
+    assert!(!env.root.join("evil.txt").exists());
+}

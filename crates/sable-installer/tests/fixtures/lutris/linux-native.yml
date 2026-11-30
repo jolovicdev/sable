@@ -1,0 +1,16 @@
+name: Example Native
+game_slug: example-native
+version: Linux tarball
+runner: linux
+script:
+  files:
+  - tarball:
+      url: https://example.com/example-native-1.2.tar.gz
+      filename: example-native-1.2.tar.gz
+  game:
+    exe: $GAMEDIR/example/start.sh
+  installer:
+  - extract:
+      file: tarball
+      dst: $GAMEDIR
+  - chmodx: $GAMEDIR/example/start.sh

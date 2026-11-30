@@ -1,0 +1,7 @@
+name: Broken
+game_slug: broken
+runner: linux
+script:
+  installer:
+  - execute:
+      command: cd $GAMEDIR && ./install.sh

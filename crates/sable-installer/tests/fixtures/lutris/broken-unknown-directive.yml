@@ -1,0 +1,11 @@
+name: Broken
+game_slug: broken
+runner: linux
+script:
+  game:
+    exe: $GAMEDIR/x
+  installer:
+  - mkdir: $GAMEDIR/a
+  - teleport:
+      src: a
+      dst: b

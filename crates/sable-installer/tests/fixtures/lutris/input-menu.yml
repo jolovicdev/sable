@@ -1,0 +1,30 @@
+name: Language Picker
+game_slug: language-picker
+version: Multi
+runner: linux
+script:
+  files:
+  - data: https://example.com/data.zip
+  game:
+    exe: $GAMEDIR/bin/game
+  installer:
+  - input_menu:
+      id: LANG
+      description: Choose the game language
+      preselect: en
+      options:
+      - en: English
+      - de: Deutsch
+  - extract:
+      file: data
+      dst: $GAMEDIR
+  - write_config:
+      file: $GAMEDIR/config/game.ini
+      section: General
+      key: Language
+      value: $INPUT_LANG
+  - write_json:
+      file: $GAMEDIR/config/settings.json
+      data:
+        language: $INPUT_LANG
+        fullscreen: true

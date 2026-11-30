@@ -1,0 +1,40 @@
+[package]
+name = "sable-providers"
+description = "Store providers and non-destructive importers for Lutris, Heroic and Steam libraries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+camino.workspace = true
+crc32fast = "1"
+flate2.workspace = true
+futures-util.workspace = true
+md-5 = "0.10"
+oo7 = { version = "0.4", default-features = false, features = ["tokio", "native_crypto"] }
+reqwest.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+sable-core.workspace = true
+sable-wine.workspace = true
+sable-installer = { path = "../sable-installer" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+
+[dev-dependencies]
+flate2.workspace = true
+md-5 = "0.10"
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+wiremock = "0.6"
+tempfile.workspace = true
+
+[lints]
+workspace = true

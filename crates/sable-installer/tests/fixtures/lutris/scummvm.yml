@@ -1,0 +1,14 @@
+name: Beneath a Steel Sky
+game_slug: beneath-a-steel-sky
+version: Freeware
+runner: scummvm
+script:
+  files:
+  - bass: https://downloads.scummvm.org/frs/extras/Beneath%20a%20Steel%20Sky/bass-cd-1.2.zip
+  game:
+    game_id: sky
+    path: $GAMEDIR
+  installer:
+  - extract:
+      file: bass
+      dst: $GAMEDIR

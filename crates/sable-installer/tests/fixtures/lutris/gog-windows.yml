@@ -1,0 +1,15 @@
+name: The Witcher Enhanced Edition
+game_slug: the-witcher
+version: GOG
+runner: wine
+script:
+  files:
+  - installer: "N/A:Select the GOG installer (setup_the_witcher_*.exe)"
+  game:
+    exe: drive_c/GOG Games/The Witcher/System/witcher.exe
+    prefix: $GAMEDIR
+  installer:
+  - task:
+      name: create_prefix
+      prefix: $GAMEDIR
+  - autosetup_gog_game: installer

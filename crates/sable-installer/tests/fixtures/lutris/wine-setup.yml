@@ -1,0 +1,35 @@
+name: Example Wine Game
+game_slug: example-wine-game
+version: Installer
+slug: example-wine-game-installer
+runner: wine
+script:
+  files:
+  - setup: https://example.com/downloads/example_setup.exe
+  game:
+    exe: $GAMEDIR/drive_c/Games/Example/Example.exe
+    prefix: $GAMEDIR
+    arch: win64
+    args: -skipintro -windowed
+  installer:
+  - task:
+      name: create_prefix
+      prefix: $GAMEDIR
+      arch: win64
+  - task:
+      name: wineexec
+      executable: setup
+      args: /SILENT /DIR="C:\Games\Example"
+      prefix: $GAMEDIR
+  - task:
+      name: winetricks
+      app: vcrun2019 d3dcompiler_47
+      prefix: $GAMEDIR
+  - task:
+      name: set_regedit
+      path: HKEY_CURRENT_USER\Software\Wine\Direct3D
+      key: VideoMemorySize
+      value: "8192"
+  system:
+    env:
+      DXVK_ASYNC: "1"

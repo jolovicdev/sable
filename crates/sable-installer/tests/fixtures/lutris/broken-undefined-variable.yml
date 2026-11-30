@@ -1,0 +1,8 @@
+name: Broken
+game_slug: broken
+runner: linux
+script:
+  installer:
+  - write_file:
+      file: $GAMEDIR/x.cfg
+      content: lang=$INPUT_LANGUAGE

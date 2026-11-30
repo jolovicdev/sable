@@ -1,0 +1,8 @@
+name: Broken
+game_slug: broken
+runner: wine
+script:
+  installer:
+  - task:
+      name: wineexec
+      prefix: $GAMEDIR

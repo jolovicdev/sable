@@ -1,0 +1,18 @@
+name: Doom Shareware
+game_slug: doom-shareware
+version: DOS
+runner: dosbox
+script:
+  files:
+  - archive: https://example.com/doom19s.zip
+  game:
+    main_file: $GAMEDIR/DOOM.EXE
+  installer:
+  - extract:
+      file: archive
+      dst: $GAMEDIR
+      format: zip
+  - mkdir: $GAMEDIR/saves
+  - write_file:
+      file: $GAMEDIR/dosbox.conf
+      content: "[autoexec]\nmount c $GAMEDIR\n"
