@@ -1,0 +1,275 @@
+//! Real-process supervision tests: a `sabled` binary is started against
+//! temporary XDG directories and driven through the IPC client while the
+//! simulator binaries from `tests/bins` play the part of games.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use camino::Utf8PathBuf;
+use common::{Env, bin};
+use sable_core::{ConfigPatch, SessionId, SessionState};
+use sable_ipc::client::Client;
+use sable_ipc::{AddLocalGame, ConfigScopeRef, Event, LogFilter, Request, Subscription};
+
+async fn add_game(client: &Client, title: &str, exe: Utf8PathBuf, args: &[&str]) -> String {
+    let detail = client
+        .add_local_game(AddLocalGame {
+            title: title.into(),
+            executable: exe,
+            runner: "linux-native".into(),
+            platform: None,
+            args: args.iter().map(|a| a.to_string()).collect(),
+            working_dir: None,
+            install_dir: None,
+        })
+        .await
+        .unwrap();
+    detail.game.slug
+}
+
+/// Session state transitions with the time they were observed, relative to launch.
+async fn launch_and_trace(
+    client: &Client,
+    slug: &str,
+    timeout: Duration,
+) -> (SessionId, Vec<(SessionState, Duration)>) {
+    let mut events = client
+        .subscribe(Subscription {
+            logs: LogFilter::None,
+        })
+        .await
+        .unwrap();
+    let start = Instant::now();
+    let info = client.launch(slug.to_string(), None).await.unwrap();
+    let mut trace = vec![(info.state, start.elapsed())];
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("session did not finish in time")
+            .expect("event stream closed");
+        if let Event::Session(s) = event
+            && s.id == info.id
+        {
+            if trace.last().map(|(st, _)| *st) != Some(s.state) {
+                trace.push((s.state, start.elapsed()));
+            }
+            if s.state.is_terminal() {
+                return (info.id, trace);
+            }
+        }
+    }
+}
+
+fn first(trace: &[(SessionState, Duration)], state: SessionState) -> Option<Duration> {
+    trace.iter().find(|(s, _)| *s == state).map(|(_, t)| *t)
+}
+
+fn read_log(path: &camino::Utf8Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn double_forking_launcher_keeps_session_running() {
+    let mut env = Env::new();
+    env.start_daemon();
+    let client = env.client().await;
+    let slug = add_game(&client, "Double Fork", bin("double-fork"), &[]).await;
+
+    let (id, trace) = launch_and_trace(&client, &slug, Duration::from_secs(10)).await;
+    let running = first(&trace, SessionState::Running).expect("never ran");
+    let draining = first(&trace, SessionState::Draining).expect("never drained");
+    let exited = first(&trace, SessionState::Exited).expect("never exited");
+    assert!(running < Duration::from_millis(300), "{trace:?}");
+    // The launcher exits at 100 ms; the detached game started at launch keeps it alive for 800 ms.
+    assert!(draining >= Duration::from_millis(800), "{trace:?}");
+    assert!(exited >= draining, "{trace:?}");
+
+    let session = env.db().session(id).await;
+    assert_eq!(session.state, SessionState::Exited);
+    assert_eq!(session.exit_code, Some(0));
+    assert_eq!(session.duration_seconds, 1);
+    let log = read_log(&session.log_path);
+    assert!(log.contains("launcher exiting"), "{log}");
+    assert!(log.contains("game done"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn draining_waits_for_wineserver_to_exit_on_its_own() {
+    let mut env = Env::new();
+    env.start_daemon();
+    let client = env.client().await;
+    let slug = add_game(&client, "Wine Drain", bin("fake-wine"), &["300"]).await;
+
+    let (id, trace) = launch_and_trace(&client, &slug, Duration::from_secs(10)).await;
+    let draining = first(&trace, SessionState::Draining).expect("never drained");
+    let exited = first(&trace, SessionState::Exited).expect("never exited");
+    assert!(draining >= Duration::from_millis(180), "{trace:?}");
+    assert!(draining < Duration::from_millis(290), "{trace:?}");
+    // wineserver starts with the game and lives 300 ms, outlasting the 200 ms foreground.
+    assert!(exited >= Duration::from_millis(290), "{trace:?}");
+    assert!(exited < Duration::from_millis(2000), "{trace:?}");
+
+    let session = env.db().session(id).await;
+    assert_eq!(session.exit_code, Some(0));
+    let log = read_log(&session.log_path);
+    assert!(!log.contains("drain period"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hung_wineserver_is_killed_after_drain_deadline() {
+    let mut env = Env::new();
+    env.start_daemon();
+    let client = env.client().await;
+    let slug = add_game(&client, "Wine Hang", bin("fake-wine"), &["60000"]).await;
+    client
+        .ack(Request::SetConfig {
+            scope: ConfigScopeRef::Game(slug.clone()),
+            patch: ConfigPatch {
+                graceful_drain_ms: Some(1000),
+                ..ConfigPatch::default()
+            },
+        })
+        .await
+        .unwrap();
+
+    let (id, trace) = launch_and_trace(&client, &slug, Duration::from_secs(10)).await;
+    let draining = first(&trace, SessionState::Draining).unwrap();
+    let exited = first(&trace, SessionState::Exited).unwrap();
+    assert!(
+        exited - draining >= Duration::from_millis(1000),
+        "{trace:?}"
+    );
+    assert!(exited < Duration::from_millis(3000), "{trace:?}");
+
+    let session = env.db().session(id).await;
+    let log = read_log(&session.log_path);
+    assert!(log.contains("after the 1000 ms drain period"), "{log}");
+    let leftover = Command::new("pgrep")
+        .args(["-f", "fake-wine --server 60000"])
+        .output()
+        .unwrap();
+    assert!(leftover.stdout.is_empty(), "wineserver simulator survived");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarted_daemon_reattaches_and_records_completion() {
+    let mut env = Env::new();
+    env.start_daemon();
+    let client = env.client().await;
+    let slug = add_game(&client, "Timed", bin("timed-game"), &["2000"]).await;
+
+    let start = Instant::now();
+    let info = client.launch(slug.clone(), None).await.unwrap();
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(500).saturating_sub(start.elapsed())).await;
+    env.kill_daemon();
+    tokio::time::sleep(Duration::from_millis(700).saturating_sub(start.elapsed())).await;
+    env.start_daemon();
+    let client = env.client().await;
+
+    let status = client.status().await.unwrap();
+    let live = status
+        .sessions
+        .iter()
+        .find(|s| s.id == info.id)
+        .expect("session was not re-attached");
+    assert!(matches!(
+        live.state,
+        SessionState::Running | SessionState::Bootstrapping
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = client.status().await.unwrap();
+        if !status.sessions.iter().any(|s| s.id == info.id) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "session never completed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let session = env.db().session(info.id).await;
+    assert_eq!(session.state, SessionState::Exited);
+    assert_eq!(session.exit_code, Some(0));
+    assert_eq!(session.duration_seconds, 2);
+    assert!(session.failure_reason.is_none());
+    let log = read_log(&session.log_path);
+    assert!(log.contains("re-attached"), "{log}");
+    assert!(log.contains("tick 19"), "{log}");
+}
+
+fn rss_kib(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn log_flood_keeps_daemon_bounded_and_responsive() {
+    let mut env = Env::new();
+    env.start_daemon();
+    let client = env.client().await;
+    let slug = add_game(&client, "Flood", bin("log-flood"), &["200000"]).await;
+    let pid = env.daemon_pid();
+    let baseline = rss_kib(pid);
+
+    let mut events = client
+        .subscribe(Subscription {
+            logs: LogFilter::All,
+        })
+        .await
+        .unwrap();
+    let info = client.launch(slug, None).await.unwrap();
+
+    let mut latencies = Vec::new();
+    let mut peak_rss = baseline;
+    let mut finished = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !finished {
+        assert!(Instant::now() < deadline, "flood session never finished");
+        let t = Instant::now();
+        let status = client.status().await.unwrap();
+        latencies.push(t.elapsed());
+        peak_rss = peak_rss.max(rss_kib(pid));
+        finished = !status.sessions.iter().any(|s| s.id == info.id);
+        while let Ok(event) = events.try_recv() {
+            if let Event::Session(s) = event
+                && s.id == info.id
+                && s.state.is_terminal()
+            {
+                finished = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert!(
+        latencies.len() > 5,
+        "too few status samples ({})",
+        latencies.len()
+    );
+    latencies.sort();
+    let p95 = latencies[(latencies.len() * 95 / 100).min(latencies.len() - 1)];
+    let worst = *latencies.last().unwrap();
+    assert!(
+        p95 < Duration::from_millis(15) && worst < Duration::from_millis(100),
+        "status latency degraded during flood: p95={p95:?}, worst={worst:?}"
+    );
+    assert!(
+        peak_rss < baseline + 64 * 1024,
+        "daemon RSS grew from {baseline} KiB to {peak_rss} KiB"
+    );
+
+    let session = env.db().session(info.id).await;
+    let log = read_log(&session.log_path);
+    let flood_lines = log.lines().filter(|l| l.starts_with("fixme:")).count();
+    assert_eq!(flood_lines, 200_000);
+}

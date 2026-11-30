@@ -1,0 +1,18 @@
+[Unit]
+Description=Sable game supervisor
+Documentation=https://github.com/jolovicdev/sable
+Requires=sabled.socket
+After=sabled.socket graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/sabled
+# Games outlive a daemon restart: only the daemon process is stopped. Sessions
+# started in their own scopes are unaffected either way, and the restarted
+# daemon re-attaches to them.
+KillMode=process
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

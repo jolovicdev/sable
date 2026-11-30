@@ -1,0 +1,10 @@
+[Unit]
+Description=Sable game supervisor socket
+
+[Socket]
+ListenStream=%t/sable/sabled.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target
