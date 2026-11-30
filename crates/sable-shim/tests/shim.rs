@@ -204,3 +204,36 @@ fn games_start_with_default_signal_dispositions() {
     let mask = u64::from_str_radix(text.split_whitespace().nth(1).unwrap(), 16).unwrap();
     assert_eq!(mask & (1 << (libc::SIGHUP - 1)), 0, "{text}");
 }
+
+fn rss_kib(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn output_without_newlines_keeps_memory_bounded() {
+    let mut shim = Shim::spawn();
+    let pid = shim.child.id();
+    let baseline = rss_kib(pid);
+    shim.start("head -c 200000000 /dev/zero | tr '\\0' a", false);
+    let (mut peak, deadline) = (baseline, Instant::now() + Duration::from_secs(30));
+    while Instant::now() < deadline {
+        peak = peak.max(rss_kib(pid));
+        if shim.pump(Duration::from_millis(50)).is_some() {
+            break;
+        }
+    }
+    assert!(
+        peak < baseline + 32 * 1024,
+        "RSS grew from {baseline} KiB to {peak} KiB"
+    );
+    let log = std::fs::read_to_string(shim.root.join("s.log")).unwrap();
+    assert!(
+        log.lines()
+            .any(|l| l.len() == 4096 && l.bytes().all(|b| b == b'a'))
+    );
+}

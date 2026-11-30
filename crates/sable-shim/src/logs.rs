@@ -64,6 +64,34 @@ fn open_append(path: &Utf8Path) -> std::io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
+/// Reads one line into `buf`, keeping at most `MAX_LINE_BYTES` of it (plus the line
+/// ending) and discarding the rest, so output without newlines cannot grow memory.
+/// Returns false at the end of input.
+fn read_line_capped(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> bool {
+    let mut read_any = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return read_any,
+        };
+        if available.is_empty() {
+            return read_any;
+        }
+        read_any = true;
+        let (used, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (available.len(), false),
+        };
+        let keep = used.min((MAX_LINE_BYTES + 2).saturating_sub(buf.len()));
+        buf.extend_from_slice(&available[..keep]);
+        reader.consume(used);
+        if done {
+            return true;
+        }
+    }
+}
+
 fn join_until(handle: JoinHandle<()>, deadline: Instant) {
     while !handle.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -130,7 +158,7 @@ impl LogPipeline {
                 let mut buf = Vec::with_capacity(512);
                 while {
                     buf.clear();
-                    matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0)
+                    read_line_capped(&mut reader, &mut buf)
                 } {
                     while matches!(buf.last(), Some(b'\n' | b'\r')) {
                         buf.pop();
@@ -233,5 +261,27 @@ fn forward(rx: Receiver<LogLine>, outbox: Arc<Outbox>, dropped: Arc<AtomicU64>) 
             reported_dropped = total;
             last_report = Instant::now();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_lines_are_cut_without_buffering_the_rest() {
+        let mut input = vec![b'a'; 10 * MAX_LINE_BYTES];
+        input.extend_from_slice(b"\r\nnext\nlast");
+        let mut reader = BufReader::with_capacity(64, &input[..]);
+        let mut buf = Vec::new();
+        assert!(read_line_capped(&mut reader, &mut buf));
+        assert_eq!(buf.len(), MAX_LINE_BYTES + 2);
+        for line in ["next\n", "last"] {
+            buf.clear();
+            assert!(read_line_capped(&mut reader, &mut buf));
+            assert_eq!(buf, line.as_bytes());
+        }
+        buf.clear();
+        assert!(!read_line_capped(&mut reader, &mut buf));
     }
 }
