@@ -6,12 +6,15 @@
 mod common;
 
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
+use camino::Utf8PathBuf;
 use common::Env;
 use md5::{Digest, Md5};
-use sable_core::SessionState;
 use sable_core::records::SnapshotTrigger;
+use sable_core::{SableError, SessionState};
+use sable_ipc::client::ClientError;
 use sable_ipc::{Event, Request, Response, Subscription};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -227,4 +230,58 @@ async fn gog_sign_in_sync_install_launch_and_cloud_conflict() {
     );
     let source = detail.sources.iter().find(|s| s.provider == "gog").unwrap();
     assert_eq!(source.metadata["client_id"], "5555");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_install_refuses_an_existing_folder() {
+    let mut env = Env::new();
+    let root = Utf8PathBuf::from_path_buf(env.root.clone()).unwrap();
+    let library = root.join("library");
+    env.extra_env = vec![
+        ("SABLE_LIBRARY_DIR".into(), library.to_string()),
+        ("SABLE_SECRET_STORE".into(), "memory".into()),
+    ];
+    let tools = root.join("data/sable/tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::write(
+        tools.join("legendary"),
+        "#!/bin/sh\ncase \"$1\" in\n  list) echo '[{\"app_name\":\"Hades\",\"app_title\":\"Hades\"}]' ;;\n  \
+         install) mkdir -p \"$5\" && echo game > \"$5/Hades.exe\" ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        tools.join("legendary"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let existing = library.join("hades");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("my-mods.txt"), b"user data").unwrap();
+    env.start_daemon();
+    let client = env.client().await;
+    client
+        .call(Request::StoreSync {
+            store: "epic".into(),
+        })
+        .await
+        .unwrap();
+
+    let refused = client
+        .call(Request::StoreInstall {
+            game: "hades".into(),
+        })
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ClientError::Remote(SableError::AlreadyExists { .. }))
+        ),
+        "{refused:?}"
+    );
+    let detail = client.get_game("hades".into()).await.unwrap();
+    assert!(!detail.game.install_dir_managed);
+    assert_eq!(
+        std::fs::read(existing.join("my-mods.txt")).unwrap(),
+        b"user data"
+    );
 }

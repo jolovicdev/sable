@@ -381,6 +381,14 @@ pub async fn install(daemon: Arc<Daemon>, game_ref: &str) -> Result<String, Sabl
             SableError::invalid(format!("{} is not from a supported store", game.title))
         })?;
     let target = daemon.paths.library().join(&game.slug);
+    // The install directory is recorded as Sable-managed and deleted on uninstall,
+    // so a folder that is already there is never adopted.
+    if target.exists() {
+        return Err(SableError::AlreadyExists {
+            kind: "install directory".into(),
+            id: target.to_string(),
+        });
+    }
     let plan = Ctx::new(&daemon)
         .await?
         .provider(&source.provider)?
