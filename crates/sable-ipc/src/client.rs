@@ -91,8 +91,11 @@ impl Client {
     }
 
     pub async fn connect_or_spawn() -> Result<Self, ClientError> {
-        let path = crate::paths::socket_path();
-        match Self::connect(&path).await {
+        Self::connect_or_spawn_with(&crate::paths::socket_path(), &daemon_binary()).await
+    }
+
+    async fn connect_or_spawn_with(path: &Utf8Path, bin: &Utf8Path) -> Result<Self, ClientError> {
+        match Self::connect(path).await {
             Ok(client) => return Ok(client),
             Err(ClientError::Connect { source, .. })
                 if matches!(
@@ -101,13 +104,21 @@ impl Client {
                 ) => {}
             Err(err) => return Err(err),
         }
-        spawn_daemon()?;
+        let mut daemon = spawn_daemon(bin)?;
         let mut last = None;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            match Self::connect(&path).await {
+            match Self::connect(path).await {
                 Ok(client) => return Ok(client),
                 Err(err) => last = Some(err),
+            }
+            if let Ok(Some(status)) = daemon.try_wait() {
+                // It may have deferred to a daemon another client started meanwhile.
+                return Self::connect(path).await.map_err(|_| {
+                    ClientError::Spawn(format!(
+                        "{bin} exited during startup ({status}); run it in a terminal to see why"
+                    ))
+                });
             }
         }
         Err(last.unwrap_or(ClientError::Disconnected))
@@ -203,17 +214,15 @@ fn daemon_binary() -> Utf8PathBuf {
         .unwrap_or_else(|| Utf8PathBuf::from("sabled"))
 }
 
-fn spawn_daemon() -> Result<(), ClientError> {
+fn spawn_daemon(bin: &Utf8Path) -> Result<std::process::Child, ClientError> {
     use std::os::unix::process::CommandExt;
 
-    let bin = daemon_binary();
-    std::process::Command::new(&bin)
+    std::process::Command::new(bin)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map(drop)
         .map_err(|err| ClientError::Spawn(format!("{bin}: {err}")))
 }
 
@@ -248,5 +257,20 @@ mod tests {
             assert!(matches!(reply, Err(ClientError::Disconnected)), "{reply:?}");
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_exits_at_startup_is_reported_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = Utf8PathBuf::from_path_buf(dir.path().join("s.sock")).unwrap();
+        let started = std::time::Instant::now();
+        let err = Client::connect_or_spawn_with(&sock, Utf8Path::new("/bin/false"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::Spawn(m) if m.contains("exited during startup")),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
