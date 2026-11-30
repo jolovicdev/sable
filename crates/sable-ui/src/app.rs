@@ -297,7 +297,29 @@ impl App {
             ("Refresh artwork", Command::RefreshArtwork),
         ];
         items.extend(cmds.into_iter().map(|(l, c)| item(l.into(), "Command", c)));
+        // Results index into the items, so an open palette is ranked again, keeping the
+        // highlighted entry when it still exists.
+        let highlighted = self
+            .palette
+            .results
+            .get(self.palette.selected)
+            .and_then(|&i| self.palette_items.get(i))
+            .map(|p| (p.label.clone(), p.hint.clone()));
         self.palette_items = items;
+        if self.palette.open {
+            self.rank_palette();
+            if let Some((label, hint)) = highlighted {
+                self.palette.selected = self
+                    .palette
+                    .results
+                    .iter()
+                    .position(|&i| {
+                        let p = &self.palette_items[i];
+                        p.label == label && p.hint == hint
+                    })
+                    .unwrap_or(0);
+            }
+        }
     }
 
     fn rank_palette(&mut self) {

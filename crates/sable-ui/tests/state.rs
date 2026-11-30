@@ -337,3 +337,37 @@ fn removing_open_game_closes_detail_without_error() {
     assert!(!app.inspector.open);
     assert!(app.notice.is_none());
 }
+
+#[test]
+fn palette_results_follow_a_library_refresh() {
+    let mut app = App::new(Mode::Grid);
+    let (hades, hollow) = (game("Hades II", None), game("Hollow Knight", None));
+    let _ = update(
+        &mut app,
+        Message::Games(Ok(vec![hades.clone(), hollow.clone()])),
+    );
+    let _ = update(&mut app, Message::PaletteOpen);
+    let _ = update(&mut app, Message::PaletteQuery("h".into()));
+    let at = app
+        .palette
+        .results
+        .iter()
+        .position(|&i| app.palette_items[i].label == "Hollow Knight")
+        .unwrap();
+    app.palette.selected = at;
+
+    let _ = update(
+        &mut app,
+        Message::Games(Ok(vec![game("Celeste", None), hades, hollow])),
+    );
+    let selected = app.palette.results[app.palette.selected];
+    assert_eq!(app.palette_items[selected].label, "Hollow Knight");
+
+    let _ = update(&mut app, Message::Games(Ok(vec![])));
+    assert!(
+        app.palette
+            .results
+            .iter()
+            .all(|&i| i < app.palette_items.len())
+    );
+}
