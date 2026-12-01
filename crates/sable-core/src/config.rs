@@ -634,15 +634,19 @@ mod tests {
                 ops in proptest::collection::vec(path_op(), 1..5),
                 host in proptest::option::of("(:?/[a-z]{1,3}:?){0,3}"),
             ) {
+                // A Set in the top layer is the final value exactly as written, repeats included.
+                let verbatim = matches!(ops.last(), Some(EnvOp::Set { .. }));
                 let ps: Vec<_> = ops.into_iter().map(|op| env_p("PATH", op)).collect();
                 let r = res(ps.first(), ps.get(1), ps.get(2), ps.get(3));
                 if let Some(val) = r.env["PATH"].value.apply(host.as_deref()) {
                     prop_assert!(!val.starts_with(':') && !val.ends_with(':') && !val.contains("::"));
-                    let parts: Vec<&str> = val.split(':').filter(|p| !p.is_empty()).collect();
-                    let mut uniq = parts.clone();
-                    uniq.sort_unstable();
-                    uniq.dedup();
-                    prop_assert_eq!(parts.len(), uniq.len());
+                    if !verbatim {
+                        let parts: Vec<&str> = val.split(':').filter(|p| !p.is_empty()).collect();
+                        let mut uniq = parts.clone();
+                        uniq.sort_unstable();
+                        uniq.dedup();
+                        prop_assert_eq!(parts.len(), uniq.len());
+                    }
                 }
             }
         }
