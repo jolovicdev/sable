@@ -39,6 +39,63 @@ pub struct RuntimeInfo {
     pub managed: bool,
 }
 
+const STABLE_WINESERVERS: &[&str] = &[
+    "/usr/lib/x86_64-linux-gnu/wine/wineserver",
+    "/usr/lib/aarch64-linux-gnu/wine/wineserver",
+    "/usr/lib/wine/wineserver",
+    "/usr/lib64/wine/wineserver",
+    "/usr/lib/i386-linux-gnu/wine/wineserver",
+];
+
+const DEV_WINESERVERS: &[&str] = &[
+    "/usr/lib/x86_64-linux-gnu/wine-development/wineserver",
+    "/usr/lib/aarch64-linux-gnu/wine-development/wineserver",
+    "/usr/lib/wine-development/wineserver",
+    "/usr/lib/i386-linux-gnu/wine-development/wineserver",
+];
+
+fn find_wineserver(wine: &Utf8Path, fallbacks: &[&Utf8Path]) -> Option<Utf8PathBuf> {
+    let sibling = wine.with_file_name("wineserver");
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    if let Ok(canon) = wine.canonicalize_utf8() {
+        let canon_sibling = canon.with_file_name("wineserver");
+        if canon_sibling.is_file() {
+            return Some(canon_sibling);
+        }
+    }
+    fallbacks
+        .iter()
+        .find(|p| p.is_file())
+        .map(|p| (*p).to_path_buf())
+}
+
+fn resolve_system_wineserver(wine: &Utf8Path) -> Option<Utf8PathBuf> {
+    if let Some(found) = find_wineserver(wine, &[]) {
+        return Some(found);
+    }
+    if let Some(found) = crate::which("wineserver") {
+        return Some(found);
+    }
+    let is_dev = wine
+        .canonicalize_utf8()
+        .ok()
+        .and_then(|p| p.file_name().map(str::to_string))
+        .is_some_and(|n| n.contains("development"));
+    let (first, second) = if is_dev {
+        (DEV_WINESERVERS, STABLE_WINESERVERS)
+    } else {
+        (STABLE_WINESERVERS, DEV_WINESERVERS)
+    };
+    let fallbacks: Vec<&Utf8Path> = first
+        .iter()
+        .chain(second.iter())
+        .map(|p| Utf8Path::new(*p))
+        .collect();
+    find_wineserver(wine, &fallbacks)
+}
+
 impl RuntimeInfo {
     /// `wine` executable of a standalone build, or Proton's bundled one.
     pub fn wine_binary(&self) -> Utf8PathBuf {
@@ -59,7 +116,12 @@ impl RuntimeInfo {
 
     /// `wineserver` matching [`Self::wine_binary`].
     pub fn wineserver_binary(&self) -> Utf8PathBuf {
-        self.wine_binary().with_file_name("wineserver")
+        let wine = self.wine_binary();
+        let sibling = wine.with_file_name("wineserver");
+        if sibling.is_file() || self.kind != RuntimeKind::Wine || self.managed || !wine.is_file() {
+            return sibling;
+        }
+        resolve_system_wineserver(&wine).unwrap_or(sibling)
     }
 }
 
@@ -272,5 +334,70 @@ mod tests {
     fn version_keys_sort_numerically() {
         assert!(version_key("GE-Proton10-4") < version_key("GE-Proton10-34"));
         assert!(version_key("GE-Proton9-27") < version_key("GE-Proton10-1"));
+    }
+
+    #[test]
+    fn wineserver_resolution_handles_siblings_symlinks_and_wrappers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+
+        // Sibling wineserver is preferred when present.
+        let sibling_dir = root.join("sibling/bin");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::write(sibling_dir.join("wine"), "").unwrap();
+        std::fs::write(sibling_dir.join("wineserver"), "").unwrap();
+        assert_eq!(
+            find_wineserver(&sibling_dir.join("wine"), &[]),
+            Some(sibling_dir.join("wineserver"))
+        );
+
+        // Symlinked wine resolves to wineserver next to the symlink target.
+        let link_dir = root.join("links");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link_wine = link_dir.join("wine");
+        std::os::unix::fs::symlink(sibling_dir.join("wine"), &link_wine).unwrap();
+        assert_eq!(
+            find_wineserver(&link_wine, &[]),
+            Some(sibling_dir.join("wineserver"))
+        );
+
+        // Wrapper wine without a sibling falls back to distro library paths.
+        let wrap_dir = root.join("wrap");
+        let lib_dir = root.join("lib/wine");
+        std::fs::create_dir_all(&wrap_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let wrap_wine = wrap_dir.join("wine");
+        let lib_server = lib_dir.join("wineserver");
+        std::fs::write(&wrap_wine, "#!/bin/sh\n").unwrap();
+        std::fs::write(&lib_server, "").unwrap();
+        assert_eq!(
+            find_wineserver(&wrap_wine, &[lib_server.as_path()]),
+            Some(lib_server)
+        );
+
+        // Managed builds and non-existent paths always return the sibling path.
+        let managed_bin = root.join("managed/bin");
+        std::fs::create_dir_all(&managed_bin).unwrap();
+        std::fs::write(managed_bin.join("wine"), "").unwrap();
+        let managed = RuntimeInfo {
+            id: "wine:custom".into(),
+            kind: RuntimeKind::Wine,
+            name: "custom".into(),
+            path: root.join("managed"),
+            managed: true,
+        };
+        assert_eq!(managed.wineserver_binary(), managed_bin.join("wineserver"));
+
+        let fake = RuntimeInfo {
+            id: "wine:system".into(),
+            kind: RuntimeKind::Wine,
+            name: "system".into(),
+            path: root.join("missing/bin/wine"),
+            managed: false,
+        };
+        assert_eq!(
+            fake.wineserver_binary(),
+            root.join("missing/bin/wineserver")
+        );
     }
 }

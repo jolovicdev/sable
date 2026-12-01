@@ -38,6 +38,7 @@ pub struct RunnerHost {
     claims: Mutex<HashMap<SessionId, ClaimRecord>>,
     /// Prefixes where an earlier session exited while shared, leaving its wineserver behind.
     orphaned: Mutex<HashSet<PrefixInode>>,
+    umu_install: tokio::sync::Mutex<()>,
 }
 
 impl RunnerHost {
@@ -55,6 +56,7 @@ impl RunnerHost {
             locks: PrefixLocks::default(),
             claims: Mutex::default(),
             orphaned: Mutex::default(),
+            umu_install: tokio::sync::Mutex::default(),
         })
     }
 
@@ -175,6 +177,26 @@ pub enum Launchable<'a> {
     Tool(&'a sable_core::WineTool),
 }
 
+pub async fn ensure_umu(
+    daemon: &Daemon,
+    progress: sable_wine::download::ProgressFn<'_>,
+) -> Result<Utf8PathBuf, SableError> {
+    if let Some(path) = daemon.runners.umu_run(&daemon.paths) {
+        return Ok(path);
+    }
+    let _guard = daemon.runners.umu_install.lock().await;
+    if let Some(path) = daemon.runners.umu_run(&daemon.paths) {
+        return Ok(path);
+    }
+    let client = sable_wine::download::http_client()?;
+    let api = env_or("SABLE_GITHUB_API", "https://api.github.com");
+    let (runtimes, downloads) = (daemon.paths.runtimes(), daemon.paths.downloads());
+    let path =
+        sable_wine::download::install_umu(&client, &api, &runtimes, &downloads, progress).await?;
+    tracing::info!(%path, "umu-launcher installed automatically");
+    Ok(path)
+}
+
 pub async fn prepare(
     daemon: &Daemon,
     session: SessionId,
@@ -183,6 +205,15 @@ pub async fn prepare(
     config: ResolvedConfig,
 ) -> Result<PreparedLaunch, SableError> {
     let host = &daemon.runners;
+    if game.runner_kind == RunnerKind::ProtonUmu
+        && host.umu_run(&daemon.paths).is_none()
+        && host
+            .runtimes(&daemon.paths)
+            .iter()
+            .any(|r| r.kind.is_proton())
+    {
+        ensure_umu(daemon, &|_, _| {}).await?;
+    }
     let source = daemon
         .game_sources(game.id)
         .await?

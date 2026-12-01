@@ -288,7 +288,10 @@ async fn run_steps(
             label: step.label().to_lowercase(),
             message: m,
         };
-        let fe = |e: SableError| f(e.to_string());
+        let fe = |e: SableError| match e {
+            SableError::Cancelled => SableError::Cancelled,
+            other => f(other.to_string()),
+        };
         let p = |t: &Template, v: &Vars| t.render_path(v).map_err(&f);
         match step {
             Step::PromptChoice {

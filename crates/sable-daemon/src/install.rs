@@ -224,6 +224,19 @@ impl DaemonHost {
                 .find(|r| r.kind == RuntimeKind::Wine)
                 .ok_or_else(|| missing_runtime("wine"))?,
         };
+        let umu = if is_proton {
+            let progress = |done: u64, total: Option<u64>| {
+                self.progress.throttled(
+                    || format!("{}: downloading umu-launcher", self.label),
+                    done,
+                    total,
+                    None,
+                );
+            };
+            Some(crate::runners::ensure_umu(&self.daemon, &progress).await?)
+        } else {
+            None
+        };
         let guard = PrefixGuard(
             &self.daemon.runners.locks,
             self.daemon
@@ -248,12 +261,7 @@ impl DaemonHost {
             _ => inv.prefix.clone(),
         };
         let wineserver = selected.wineserver_binary();
-        let base = if is_proton {
-            let umu = self
-                .daemon
-                .runners
-                .umu_run(&self.daemon.paths)
-                .ok_or_else(|| missing_runtime("umu-launcher"))?;
+        let base = if let Some(umu) = umu {
             env.insert("PROTONPATH".into(), selected.path.to_string());
             env.insert("GAMEID".into(), "umu-default".into());
             env.insert(
@@ -268,6 +276,9 @@ impl DaemonHost {
                 if inv.win32 { "win32" } else { "win64" }.into(),
             );
             env.insert("WINE".into(), wine_bin.clone());
+            if wineserver.is_file() {
+                env.insert("WINESERVER".into(), wineserver.to_string());
+            }
             wine_bin
         };
         let (program, args) = match inv.action {
@@ -310,8 +321,20 @@ impl DaemonHost {
             return Ok(());
         }
         // Wait for the whole prefix so later steps see the finished install and flushed registry.
-        self.run(wineserver.as_str(), vec!["-w".into()], server_env, &cwd)
+        if let Err(err) = self
+            .run(wineserver.as_str(), vec!["-w".into()], server_env, &cwd)
             .await
+        {
+            let _ = crate::runners::run_wineserver(
+                &wineserver,
+                &inv.prefix,
+                "-k",
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            return Err(err);
+        }
+        Ok(())
     }
 }
 

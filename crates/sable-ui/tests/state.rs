@@ -460,10 +460,18 @@ fn reopening_the_wizard_keeps_a_running_install() {
     use sable_ui::panels::WizardMsg;
     let mut app = App::new(Mode::Grid);
     start_install(&mut app);
+    let _ = update(&mut app, Message::Wizard(WizardMsg::Close));
+    assert!(!app.wizard.open);
+    assert_eq!(app.wizard.task.as_deref(), Some("install-1"));
+    assert!(app.wizard.progress.is_some());
     let _ = update(&mut app, Message::Wizard(WizardMsg::Open));
+    assert!(app.wizard.open);
     assert_eq!(app.wizard.task.as_deref(), Some("install-1"));
     let _ = update(&mut app, install_prompt("install-1"));
     assert!(app.wizard.prompt.is_some());
+    let _ = update(&mut app, Message::Wizard(WizardMsg::Cancel));
+    assert!(!app.wizard.open);
+    assert!(app.wizard.prompt.is_none());
 }
 
 #[test]

@@ -47,6 +47,7 @@ pub enum Command {
     SetMode(Mode),
     Import(ImportSource),
     InstallProton,
+    InstallUmu,
     AddGame,
     Doctor,
     RefreshArtwork,
@@ -302,6 +303,7 @@ impl App {
             ("Import from Steam", Command::Import(ImportSource::Steam)),
             ("Add game", Command::AddGame),
             ("Install GE-Proton", Command::InstallProton),
+            ("Install umu-launcher", Command::InstallUmu),
             ("Run Sable doctor", Command::Doctor),
             ("Refresh artwork", Command::RefreshArtwork),
         ];
@@ -803,6 +805,14 @@ fn run_command(app: &mut App, command: Command) -> Task<Message> {
                     .map_err(err)
             },
             |r| Message::Done(r.map(|_| "Installing GE-Proton".into())),
+        ),
+        InstallUmu => Task::perform(
+            async move {
+                c.install_runtime(sable_ipc::RuntimeInstall::Umu)
+                    .await
+                    .map_err(err)
+            },
+            |r| Message::Done(r.map(|_| "Installing umu-launcher".into())),
         ),
         Doctor => Task::perform(async move { c.doctor().await.map_err(err) }, |r| {
             use sable_ipc::CheckStatus::*;

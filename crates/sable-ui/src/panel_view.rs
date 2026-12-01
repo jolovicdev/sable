@@ -639,6 +639,11 @@ fn wizard_body(app: &App, accent: Color) -> Element<'_, WizardMsg> {
             heading("Installing"),
             t(progress.clone()).color(TEXT_SECONDARY),
             iced::widget::progress_bar(0.0..=1.0, 0.5).girth(4),
+            meta("You can hide this window while the installer runs."),
+            row![
+                Space::new().width(Fill),
+                qbtn("Cancel install", [8, 12], Cancel)
+            ],
         ]
         .spacing(12)
         .into();
@@ -786,12 +791,15 @@ fn wizard_view(app: &App) -> Element<'_, WizardMsg> {
         Some(e) => meta(e.clone()).color(ERROR).into(),
         None => Space::new().into(),
     };
+    let running =
+        app.wizard.task.is_some() && app.wizard.done.is_none() && app.wizard.error.is_none();
+    let close_label = if running { "Hide" } else { "Close" };
     let content = column![
         wizard_body(app, app.accent()),
         error,
         row![
             Space::new().width(Fill),
-            qbtn("Close", [6, 10], WizardMsg::Close)
+            qbtn(close_label, [6, 10], WizardMsg::Close)
         ],
     ]
     .spacing(12);

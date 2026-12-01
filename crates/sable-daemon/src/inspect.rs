@@ -140,10 +140,13 @@ pub async fn report(daemon: &Daemon, game_ref: &str) -> Result<String, SableErro
         serde_json::to_string_pretty(&config).map_err(SableError::internal)?
     );
     if let Some(s) = &last {
+        let code = s
+            .exit_code
+            .map_or_else(|| "none".to_string(), |c| c.to_string());
         let _ = writeln!(
             out,
-            "\nLast session: {} exit {:?} after {} s",
-            s.state, s.exit_code, s.duration_seconds
+            "\nLast session: {} (exit {code}) after {} s",
+            s.state, s.duration_seconds
         );
         for line in &lines {
             let _ = writeln!(out, "{line}");

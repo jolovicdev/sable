@@ -446,6 +446,7 @@ pub enum WizardField {
 pub enum WizardMsg {
     Open,
     Close,
+    Cancel,
     Choose(WizardKind),
     Field(WizardField, String),
     Browse,
@@ -499,11 +500,15 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
         }
         Close => {
             w.open = false;
+        }
+        Cancel => {
+            w.open = false;
+            w.prompt = None;
             if let (Some(task_id), Some(c)) = (w.task.clone(), app.client.clone())
                 && w.done.is_none()
                 && w.error.is_none()
             {
-                return ack_task(c, Request::CancelTask { task_id }, "Install cancelled");
+                return ack_task(c, Request::CancelTask { task_id }, "Cancelling install");
             }
         }
         Choose(kind) => (w.kind, w.error) = (kind, None),

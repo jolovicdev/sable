@@ -131,6 +131,9 @@ where
     if let Some(p) = dest.parent() {
         std::fs::create_dir_all(p)?;
     }
+    if dest.exists() {
+        let _ = std::fs::remove_dir_all(dest);
+    }
     std::fs::rename(&src, dest)?;
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::remove_file(&archive)?;

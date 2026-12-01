@@ -240,6 +240,7 @@ struct TestHost {
     choices: BTreeMap<String, String>,
     wine: Mutex<Vec<WineInvocation>>,
     cancel_at: Option<Instant>,
+    cancel_wine: bool,
 }
 
 impl InstallHost for TestHost {
@@ -284,6 +285,9 @@ impl InstallHost for TestHost {
         Box::pin(async { Ok(()) })
     }
     fn run_wine(&self, inv: WineInvocation) -> BoxFuture<'_, Result<(), SableError>> {
+        if self.cancel_wine {
+            return Box::pin(async { Err(SableError::Cancelled) });
+        }
         if inv.action == WineAction::Boot {
             std::fs::create_dir_all(inv.prefix.join("drive_c")).unwrap();
             std::fs::write(inv.prefix.join("user.reg"), "WINE REGISTRY Version 2\n\n").unwrap();
@@ -313,6 +317,24 @@ async fn cancelling_during_a_program_stops_it_and_installs_nothing() {
     let result = exec::execute(&plan, &env.ctx(&target), &host).await;
     assert!(matches!(result, Err(SableError::Cancelled)), "{result:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn cancelling_a_wine_step_returns_cancelled() {
+    let env = Env::new();
+    let plan = sable_installer::native::parse(
+        "name = 'Wine Cancel'\nrunner = 'wine'\n\
+         [[steps]]\naction = 'create_prefix'\nprefix = '$GAMEDIR/prefix'\n",
+    )
+    .unwrap();
+    let host = TestHost {
+        cancel_wine: true,
+        ..TestHost::default()
+    };
+    let target = env.library.join("wine-cancel");
+    let result = exec::execute(&plan, &env.ctx(&target), &host).await;
+    assert!(matches!(result, Err(SableError::Cancelled)), "{result:?}");
     assert!(!target.exists());
 }
 
