@@ -1,10 +1,12 @@
 //! Store providers and importers for existing game libraries.
 
+pub mod achievements;
 pub mod cli_stores;
 pub mod gog;
 pub mod heroic;
 pub mod itch;
 pub mod lutris;
+pub mod metadata;
 pub mod model;
 pub mod secrets;
 pub mod steam;

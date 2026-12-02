@@ -10,7 +10,7 @@ use sable_core::{
     Game, GameId, InstallState, LaunchTarget, RunnerKind, SableError, SessionId, SourceId,
 };
 use sable_db::repo::{games, snapshots as snapshot_repo, sources, targets};
-use sable_ipc::Event;
+use sable_ipc::{Event, ServiceKind, ServiceStatus};
 use sable_providers::cli_stores::{self, Legendary, Nile};
 use sable_providers::gog::Endpoints;
 use sable_providers::gog::api::GogApi;
@@ -37,6 +37,24 @@ async fn secrets() -> Result<&'static dyn SecretStore, SableError> {
         })
         .await?;
     Ok(store.as_ref())
+}
+
+fn cli_store_config_dir(home: &Utf8Path, override_env: &str, name: &str) -> Utf8PathBuf {
+    if let Some(dir) = env_opt(override_env) {
+        return Utf8PathBuf::from(dir);
+    }
+    if let Some(xdg) = env_opt("XDG_CONFIG_HOME") {
+        return Utf8PathBuf::from(xdg).join(name);
+    }
+    home.join(".config").join(name)
+}
+
+fn legendary_config_dir(home: &Utf8Path) -> Utf8PathBuf {
+    cli_store_config_dir(home, "LEGENDARY_CONFIG_PATH", "legendary")
+}
+
+fn nile_config_dir(home: &Utf8Path) -> Utf8PathBuf {
+    cli_store_config_dir(home, "NILE_CONFIG_PATH", "nile")
 }
 
 struct Ctx {
@@ -91,7 +109,7 @@ impl Ctx {
             }),
             "amazon" => Box::new(Nile {
                 program: tool("nile")?,
-                config_dir: self.home.join(".config/nile"),
+                config_dir: nile_config_dir(&self.home),
             }),
             other => return Err(SableError::not_found("store", other)),
         })
@@ -150,7 +168,20 @@ impl StoreProvider for Gog<'_> {
     }
 }
 
+pub const RETROACHIEVEMENTS_SERVICE: &str = "retroachievements";
+pub const STEAM_WEB_SERVICE: &str = "steam-web";
+
+const STEAMGRIDDB_URL: &str = "https://www.steamgriddb.com/profile/preferences/api";
+const RETROACHIEVEMENTS_URL: &str = "https://retroachievements.org/settings";
+const STEAM_WEB_URL: &str = "https://steamcommunity.com/dev/apikey";
+
 pub async fn login_url(daemon: &Daemon, store: &str) -> Result<Option<String>, SableError> {
+    match store {
+        crate::media::STEAMGRIDDB_SERVICE => return Ok(Some(STEAMGRIDDB_URL.into())),
+        RETROACHIEVEMENTS_SERVICE => return Ok(Some(RETROACHIEVEMENTS_URL.into())),
+        STEAM_WEB_SERVICE => return Ok(Some(STEAM_WEB_URL.into())),
+        _ => {}
+    }
     Ok(Ctx::new(daemon).await?.provider(store)?.auth_url())
 }
 
@@ -158,18 +189,309 @@ pub async fn secret(service: &str) -> Result<Option<String>, SableError> {
     secrets().await?.get(service, "api-key").await
 }
 
+pub async fn credentials_pair(service: &str) -> Result<Option<(String, String)>, SableError> {
+    let Some(raw) = secrets().await?.get(service, "credentials").await? else {
+        return Ok(None);
+    };
+    let Some((left, right)) = raw.split_once(':') else {
+        return Ok(None);
+    };
+    if left.is_empty() || right.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((left.to_string(), right.to_string())))
+}
+
+pub async fn gog_credentials(daemon: &Daemon) -> Result<Option<(String, String)>, SableError> {
+    let ctx = Ctx::new(daemon).await?;
+    let auth = ctx.gog_auth();
+    if auth.stored().await?.is_none() {
+        return Ok(None);
+    }
+    let creds = auth.credentials().await?;
+    Ok(Some((creds.access_token, creds.user_id)))
+}
+
+fn parse_credential_pair(code: &str, label: &str) -> Result<String, SableError> {
+    let trimmed = code.trim();
+    let Some((left, right)) = trimmed.split_once(':') else {
+        return Err(SableError::invalid(format!(
+            "{label} must be formatted as <id_or_user>:<api_key>"
+        )));
+    };
+    if left.trim().is_empty() || right.trim().is_empty() {
+        return Err(SableError::invalid(format!(
+            "{label} must be formatted as <id_or_user>:<api_key>"
+        )));
+    }
+    Ok(format!("{}:{}", left.trim(), right.trim()))
+}
+
 pub async fn login(daemon: &Daemon, store: &str, code: &str) -> Result<(), SableError> {
-    if store == crate::media::STEAMGRIDDB_SERVICE {
-        return secrets().await?.set(store, "api-key", code.trim()).await;
+    match store {
+        "itch" => {
+            if code.trim().is_empty() {
+                return Err(SableError::invalid("itch.io API key must not be empty"));
+            }
+        }
+        crate::media::STEAMGRIDDB_SERVICE => {
+            let key = code.trim();
+            if key.is_empty() {
+                return Err(SableError::invalid("SteamGridDB API key must not be empty"));
+            }
+            return secrets().await?.set(store, "api-key", key).await;
+        }
+        RETROACHIEVEMENTS_SERVICE => {
+            let formatted = parse_credential_pair(code, "RetroAchievements credentials")?;
+            return secrets().await?.set(store, "credentials", &formatted).await;
+        }
+        STEAM_WEB_SERVICE => {
+            let formatted = parse_credential_pair(code, "Steam Web API credentials")?;
+            return secrets().await?.set(store, "credentials", &formatted).await;
+        }
+        _ => {}
     }
     Ctx::new(daemon)
         .await?
         .provider(store)?
-        .exchange_code(code)
+        .exchange_code(code.trim())
         .await
 }
 
+fn read_json_field(path: &Utf8Path, keys: &[&str]) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    keys.iter()
+        .find_map(|k| val.get(k)?.as_str().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn read_nile_user(path: &Utf8Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let info = &val["extensions"]["customer_info"];
+    [
+        info.get("name"),
+        info.get("given_name"),
+        info.get("user_id"),
+        val.get("name"),
+        val.get("given_name"),
+        val.get("account_id"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    .map(str::to_string)
+    .or_else(|| Some("Signed in".into()))
+}
+
+pub async fn list_services(daemon: &Daemon) -> Result<Vec<ServiceStatus>, SableError> {
+    let store = secrets().await.ok();
+    let endpoints =
+        env_opt("SABLE_GOG_API").map_or_else(Endpoints::default, |b| Endpoints::all(&b));
+    let tools = daemon.paths.data.join("tools");
+    let home = &daemon.paths.home;
+
+    let gog_detail = if let Some(s) = store {
+        s.get("gog", "credentials")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<sable_providers::gog::auth::Credentials>(&j).ok())
+            .map(|c| format!("User {}", c.user_id))
+    } else {
+        None
+    };
+    let itch_connected = if let Some(s) = store {
+        s.get("itch", "api-key")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.is_empty())
+    } else {
+        false
+    };
+    let sgdb_connected = if let Some(s) = store {
+        s.get(crate::media::STEAMGRIDDB_SERVICE, "api-key")
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.is_empty())
+    } else {
+        false
+    };
+    let ra_user = if let Some(s) = store {
+        s.get(RETROACHIEVEMENTS_SERVICE, "credentials")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.split_once(':').map(|(u, _)| u.to_string()))
+            .filter(|u| !u.is_empty())
+    } else {
+        None
+    };
+    let steam_web_id = if let Some(s) = store {
+        s.get(STEAM_WEB_SERVICE, "credentials")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.split_once(':').map(|(id, _)| id.to_string()))
+            .filter(|id| !id.is_empty())
+    } else {
+        None
+    };
+
+    let legendary_installed = cli_stores::find_tool("legendary", &tools).is_some();
+    let epic_user = read_json_field(
+        &legendary_config_dir(home).join("user.json"),
+        &["displayName", "account_id"],
+    );
+    let epic_connected = legendary_installed && epic_user.is_some();
+    let epic_detail = if !legendary_installed {
+        Some("legendary not installed".into())
+    } else {
+        epic_user
+    };
+
+    let nile_installed = cli_stores::find_tool("nile", &tools).is_some();
+    let amazon_user = read_nile_user(&nile_config_dir(home).join("user.json"));
+    let amazon_connected = nile_installed && amazon_user.is_some();
+    let amazon_detail = if !nile_installed {
+        Some("nile not installed".into())
+    } else {
+        amazon_user
+    };
+
+    Ok(vec![
+        ServiceStatus {
+            id: "gog".into(),
+            name: "GOG".into(),
+            kind: ServiceKind::Store,
+            connected: gog_detail.is_some(),
+            detail: gog_detail,
+            login_url: Some(sable_providers::gog::auth::login_url(&endpoints)),
+            hint: "Paste the redirect URL or authorization code after signing in.".into(),
+        },
+        ServiceStatus {
+            id: "itch".into(),
+            name: "itch.io".into(),
+            kind: ServiceKind::Store,
+            connected: itch_connected,
+            detail: itch_connected.then(|| "API key stored".into()),
+            login_url: Some("https://itch.io/user/settings/api-keys".into()),
+            hint: "Paste an itch.io API key.".into(),
+        },
+        ServiceStatus {
+            id: "epic".into(),
+            name: "Epic Games".into(),
+            kind: ServiceKind::Store,
+            connected: epic_connected,
+            detail: epic_detail,
+            login_url: Some("https://legendary.gl/epiclogin".into()),
+            hint: "Paste the Epic authorization code from the login page.".into(),
+        },
+        ServiceStatus {
+            id: "amazon".into(),
+            name: "Amazon Games".into(),
+            kind: ServiceKind::Store,
+            connected: amazon_connected,
+            detail: amazon_detail,
+            login_url: None,
+            hint: "Sign in with nile.".into(),
+        },
+        ServiceStatus {
+            id: crate::media::STEAMGRIDDB_SERVICE.into(),
+            name: "SteamGridDB".into(),
+            kind: ServiceKind::Artwork,
+            connected: sgdb_connected,
+            detail: sgdb_connected.then(|| "API key stored".into()),
+            login_url: Some(STEAMGRIDDB_URL.into()),
+            hint: "Paste your SteamGridDB API key.".into(),
+        },
+        ServiceStatus {
+            id: RETROACHIEVEMENTS_SERVICE.into(),
+            name: "RetroAchievements".into(),
+            kind: ServiceKind::Achievements,
+            connected: ra_user.is_some(),
+            detail: ra_user,
+            login_url: Some(RETROACHIEVEMENTS_URL.into()),
+            hint: "Enter credentials as username:api_key.".into(),
+        },
+        ServiceStatus {
+            id: STEAM_WEB_SERVICE.into(),
+            name: "Steam Web API".into(),
+            kind: ServiceKind::Achievements,
+            connected: steam_web_id.is_some(),
+            detail: steam_web_id,
+            login_url: Some(STEAM_WEB_URL.into()),
+            hint: "Enter credentials as steamid64:api_key.".into(),
+        },
+    ])
+}
+
+pub async fn logout(daemon: &Daemon, service: &str) -> Result<(), SableError> {
+    let tools = daemon.paths.data.join("tools");
+    match service {
+        "gog" => secrets().await?.delete("gog", "credentials").await,
+        "itch" => secrets().await?.delete("itch", "api-key").await,
+        crate::media::STEAMGRIDDB_SERVICE => {
+            secrets()
+                .await?
+                .delete(crate::media::STEAMGRIDDB_SERVICE, "api-key")
+                .await
+        }
+        RETROACHIEVEMENTS_SERVICE => {
+            secrets()
+                .await?
+                .delete(RETROACHIEVEMENTS_SERVICE, "credentials")
+                .await
+        }
+        STEAM_WEB_SERVICE => {
+            secrets()
+                .await?
+                .delete(STEAM_WEB_SERVICE, "credentials")
+                .await
+        }
+        "epic" => {
+            if let Some(program) = cli_stores::find_tool("legendary", &tools) {
+                let _ = tokio::process::Command::new(program)
+                    .args(["auth", "--delete"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .await;
+            }
+            let user_json = legendary_config_dir(&daemon.paths.home).join("user.json");
+            if let Err(err) = std::fs::remove_file(user_json)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+            Ok(())
+        }
+        "amazon" => {
+            if let Some(program) = cli_stores::find_tool("nile", &tools) {
+                let _ = tokio::process::Command::new(program)
+                    .args(["auth", "--logout"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .await;
+            }
+            let user_json = nile_config_dir(&daemon.paths.home).join("user.json");
+            if let Err(err) = std::fs::remove_file(user_json)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+            Ok(())
+        }
+        other => Err(SableError::not_found("service", other)),
+    }
+}
+
 pub async fn sync(daemon: &Daemon, store: &str) -> Result<sable_ipc::ImportSummary, SableError> {
+    static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SYNC_LOCK.lock().await;
     let owned = Ctx::new(daemon)
         .await?
         .provider(store)?

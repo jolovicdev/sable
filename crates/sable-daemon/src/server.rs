@@ -14,8 +14,8 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::state::Daemon;
 use crate::{
-    bundle, doctor, importer, inspect, install, library, media, runners, snapshots, stores,
-    supervisor, uninstall,
+    achievements, bundle, doctor, importer, inspect, install, library, media, metadata, runners,
+    snapshots, stores, supervisor, uninstall,
 };
 
 pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
@@ -205,6 +205,7 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Result<Response, Sabl
         Request::AddLocalGame(spec) => {
             let detail = library::add_local(daemon, spec).await?;
             media::spawn_refresh(daemon.clone(), Some(detail.game.id));
+            metadata::spawn_refresh(daemon.clone(), Some(detail.game.id.to_string()));
             Response::Game(Box::new(detail))
         }
         Request::RemoveGame {
@@ -301,6 +302,7 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Result<Response, Sabl
         Request::Import(sources) => {
             let summary = importer::run(daemon, sources).await?;
             media::spawn_refresh(daemon.clone(), None);
+            metadata::spawn_refresh(daemon.clone(), None);
             Response::Imported(summary)
         }
         Request::InspectExecutable { path } => {
@@ -333,6 +335,30 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Result<Response, Sabl
             media::spawn_refresh(daemon.clone(), id);
             Response::Ack
         }
+        Request::SearchArtwork {
+            query,
+            kind,
+            steam_appid,
+        } => Response::ArtworkCandidates(
+            media::search_artwork(daemon, query, kind, steam_appid).await?,
+        ),
+        Request::SetMedia { game, kind, input } => {
+            media::set_media(daemon, &game, kind, input).await?;
+            Response::Ack
+        }
+        Request::RefreshMetadata { game } => {
+            metadata::refresh(daemon, game.as_deref()).await?;
+            Response::Ack
+        }
+        Request::SyncAchievements { game } => {
+            achievements::sync(daemon, game.as_deref()).await?;
+            Response::Ack
+        }
+        Request::ListServices => Response::Services(stores::list_services(daemon).await?),
+        Request::ServiceLogout { service } => {
+            stores::logout(daemon, &service).await?;
+            Response::Ack
+        }
         Request::Install(req) => Response::Task(install::start(daemon.clone(), req).await?),
         Request::AnswerPrompt {
             task_id,
@@ -356,6 +382,7 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Result<Response, Sabl
         Request::StoreSync { store } => {
             let summary = stores::sync(daemon, &store).await?;
             media::spawn_refresh(daemon.clone(), None);
+            metadata::spawn_refresh(daemon.clone(), None);
             Response::Imported(summary)
         }
         Request::StoreInstall { game } => {

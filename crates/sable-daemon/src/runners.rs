@@ -125,6 +125,7 @@ struct CtxData {
     prefix_root: Utf8PathBuf,
     session_dir: Utf8PathBuf,
     source: Option<(String, String)>,
+    reaper: Option<Utf8PathBuf>,
 }
 
 impl CtxData {
@@ -136,6 +137,11 @@ impl CtxData {
         source: Option<(String, String)>,
     ) -> Self {
         let host = &daemon.runners;
+        let reaper = if daemon.shim_bin.is_absolute() && daemon.shim_bin.is_file() {
+            Some(daemon.shim_bin.clone())
+        } else {
+            sable_wine::which(daemon.shim_bin.as_str()).filter(|p| p.is_file())
+        };
         Self {
             host_env: std::env::vars().collect(),
             runtimes: host.runtimes(&daemon.paths),
@@ -151,6 +157,7 @@ impl CtxData {
             prefix_root: daemon.paths.prefixes(),
             session_dir,
             source,
+            reaper,
         }
     }
 
@@ -168,6 +175,7 @@ impl CtxData {
             session_dir: &self.session_dir,
             data_dir: &daemon.paths.data,
             source: self.source.as_ref().map(|(p, e)| (p.as_str(), e.as_str())),
+            reaper: self.reaper.as_deref(),
         }
     }
 }

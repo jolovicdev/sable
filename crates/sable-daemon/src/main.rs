@@ -1,5 +1,6 @@
 //! `sabled`: owns the library database and supervises game sessions over a Unix socket.
 
+mod achievements;
 mod bundle;
 mod doctor;
 mod importer;
@@ -8,6 +9,7 @@ mod install;
 mod leases;
 mod library;
 mod media;
+mod metadata;
 mod paths;
 mod runners;
 mod server;

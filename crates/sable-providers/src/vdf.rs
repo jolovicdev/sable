@@ -119,6 +119,12 @@ pub enum Bin {
     Map(Vec<(String, Bin)>),
     Str(String),
     Int(u32),
+    Float(u32),
+    Ptr(u32),
+    WStr(String),
+    Color(u32),
+    U64(u64),
+    I64(i64),
 }
 
 impl Bin {
@@ -144,26 +150,78 @@ fn read_cstr(data: &[u8], pos: &mut usize) -> Result<String, String> {
     Ok(s)
 }
 
-fn read_map(data: &[u8], pos: &mut usize) -> Result<Vec<(String, Bin)>, String> {
+fn read_u32(data: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let end = pos.checked_add(4).ok_or("integer offset overflow")?;
+    let b: [u8; 4] = data
+        .get(*pos..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("truncated integer")?;
+    *pos = end;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let end = pos.checked_add(8).ok_or("u64 offset overflow")?;
+    let b: [u8; 8] = data
+        .get(*pos..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("truncated u64")?;
+    *pos = end;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_i64(data: &[u8], pos: &mut usize) -> Result<i64, String> {
+    let end = pos.checked_add(8).ok_or("i64 offset overflow")?;
+    let b: [u8; 8] = data
+        .get(*pos..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or("truncated i64")?;
+    *pos = end;
+    Ok(i64::from_le_bytes(b))
+}
+
+fn read_wstr(data: &[u8], pos: &mut usize) -> Result<String, String> {
+    let mut units = Vec::new();
+    loop {
+        let end = pos.checked_add(2).ok_or("wide string offset overflow")?;
+        let b: [u8; 2] = data
+            .get(*pos..end)
+            .and_then(|s| s.try_into().ok())
+            .ok_or("unterminated wide string")?;
+        *pos = end;
+        let unit = u16::from_le_bytes(b);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    Ok(String::from_utf16_lossy(&units))
+}
+
+const MAX_DEPTH: usize = 64;
+
+fn read_map(data: &[u8], pos: &mut usize, depth: usize) -> Result<Vec<(String, Bin)>, String> {
+    if depth >= MAX_DEPTH {
+        return Err("binary vdf nesting exceeds maximum depth".into());
+    }
     let mut entries = Vec::new();
     loop {
         let kind = *data.get(*pos).ok_or("truncated binary vdf")?;
         *pos += 1;
-        if kind == 0x08 {
+        if kind == 0x08 || kind == 0x0B {
             return Ok(entries);
         }
         let key = read_cstr(data, pos)?;
         let val = match kind {
-            0x00 => Bin::Map(read_map(data, pos)?),
+            0x00 => Bin::Map(read_map(data, pos, depth + 1)?),
             0x01 => Bin::Str(read_cstr(data, pos)?),
-            0x02 => {
-                let b: [u8; 4] = data
-                    .get(*pos..*pos + 4)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or("truncated integer")?;
-                *pos += 4;
-                Bin::Int(u32::from_le_bytes(b))
-            }
+            0x02 => Bin::Int(read_u32(data, pos)?),
+            0x03 => Bin::Float(read_u32(data, pos)?),
+            0x04 => Bin::Ptr(read_u32(data, pos)?),
+            0x05 => Bin::WStr(read_wstr(data, pos)?),
+            0x06 => Bin::Color(read_u32(data, pos)?),
+            0x07 => Bin::U64(read_u64(data, pos)?),
+            0x0A => Bin::I64(read_i64(data, pos)?),
             other => return Err(format!("unsupported binary vdf type {other:#x}")),
         };
         entries.push((key, val));
@@ -171,7 +229,7 @@ fn read_map(data: &[u8], pos: &mut usize) -> Result<Vec<(String, Bin)>, String> 
 }
 
 pub fn parse_binary(data: &[u8]) -> Result<Bin, String> {
-    Ok(Bin::Map(read_map(data, &mut 0)?))
+    Ok(Bin::Map(read_map(data, &mut 0, 0)?))
 }
 
 fn write_map(out: &mut Vec<u8>, entries: &[(String, Bin)]) {
@@ -180,6 +238,12 @@ fn write_map(out: &mut Vec<u8>, entries: &[(String, Bin)]) {
             Bin::Map(_) => 0x00,
             Bin::Str(_) => 0x01,
             Bin::Int(_) => 0x02,
+            Bin::Float(_) => 0x03,
+            Bin::Ptr(_) => 0x04,
+            Bin::WStr(_) => 0x05,
+            Bin::Color(_) => 0x06,
+            Bin::U64(_) => 0x07,
+            Bin::I64(_) => 0x0A,
         });
         out.extend_from_slice(key.as_bytes());
         out.push(0);
@@ -189,7 +253,17 @@ fn write_map(out: &mut Vec<u8>, entries: &[(String, Bin)]) {
                 out.extend_from_slice(s.as_bytes());
                 out.push(0);
             }
-            Bin::Int(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Bin::Int(v) | Bin::Float(v) | Bin::Ptr(v) | Bin::Color(v) => {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Bin::WStr(s) => {
+                for unit in s.encode_utf16() {
+                    out.extend_from_slice(&unit.to_le_bytes());
+                }
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+            Bin::U64(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Bin::I64(v) => out.extend_from_slice(&v.to_le_bytes()),
         }
     }
     out.push(0x08);
@@ -229,6 +303,12 @@ mod tests {
                 Bin::Map(vec![
                     ("appid".into(), Bin::Int(0x8abc_def0)),
                     ("AppName".into(), Bin::Str("Sekiro".into())),
+                    ("score".into(), Bin::Float(0x3f80_0000)),
+                    ("ptr".into(), Bin::Ptr(0x1234_5678)),
+                    ("wide".into(), Bin::WStr("Sekiro™".into())),
+                    ("color".into(), Bin::Color(0xff11_2233)),
+                    ("steamid".into(), Bin::U64(76_561_198_000_000_000)),
+                    ("delta".into(), Bin::I64(-42)),
                     ("tags".into(), Bin::Map(vec![])),
                 ]),
             )]),
