@@ -553,7 +553,7 @@ async fn metadata_and_achievements_round_trip() {
 }
 
 #[tokio::test]
-async fn replace_for_provider_preserves_unlocks_and_ignores_empty() {
+async fn replace_for_provider_reflects_locked_state_and_ignores_empty() {
     let (_dir, db) = temp_db();
     let game = sample_game("Celeste");
     let gid = game.id;
@@ -600,8 +600,8 @@ async fn replace_for_provider_preserves_unlocks_and_ignores_empty() {
         .unwrap();
     assert_eq!(after_empty.len(), 2);
 
-    // Partial update preserves prior unlock/timestamp/rarity while pruning removed IDs and adding new ones.
-    let updated = vec![
+    // Same-account unlocked update without timestamp preserves prior unlocked_at and metadata.
+    let same_account_unlocked = vec![
         Achievement {
             game_id: gid,
             provider: "steam".into(),
@@ -609,7 +609,7 @@ async fn replace_for_provider_preserves_unlocks_and_ignores_empty() {
             name: "First Chapter (Updated)".into(),
             description: None,
             icon_url: None,
-            unlocked: false,
+            unlocked: true,
             unlocked_at: None,
             rarity_percent: None,
             hidden: false,
@@ -627,9 +627,11 @@ async fn replace_for_provider_preserves_unlocks_and_ignores_empty() {
             hidden: false,
         },
     ];
-    db.write(move |tx| achievements::replace_for_provider(tx, gid, "steam", &updated))
-        .await
-        .unwrap();
+    db.write(move |tx| {
+        achievements::replace_for_provider(tx, gid, "steam", &same_account_unlocked)
+    })
+    .await
+    .unwrap();
     let got = db
         .read(move |c| achievements::list_for_game(c, gid))
         .await
@@ -644,4 +646,119 @@ async fn replace_for_provider_preserves_unlocks_and_ignores_empty() {
     assert_eq!(first.icon_url.as_deref(), Some("https://cdn/1.png"));
     assert!(got.iter().any(|a| a.external_id == "NEW"));
     assert!(!got.iter().any(|a| a.external_id == "OLD"));
+
+    // Switching to another account where FIRST is locked must clear unlocked and unlocked_at.
+    let other_account_locked = vec![Achievement {
+        game_id: gid,
+        provider: "steam".into(),
+        external_id: "FIRST".into(),
+        name: "First Chapter".into(),
+        description: None,
+        icon_url: None,
+        unlocked: false,
+        unlocked_at: None,
+        rarity_percent: None,
+        hidden: false,
+    }];
+    db.write(move |tx| achievements::replace_for_provider(tx, gid, "steam", &other_account_locked))
+        .await
+        .unwrap();
+    let after_switch = db
+        .read(move |c| achievements::list_for_game(c, gid))
+        .await
+        .unwrap();
+    assert_eq!(after_switch.len(), 1);
+    assert!(!after_switch[0].unlocked);
+    assert_eq!(after_switch[0].unlocked_at, None);
+
+    // clear_for_provider wipes all rows for that provider only.
+    let ra = vec![Achievement {
+        game_id: gid,
+        provider: "retroachievements".into(),
+        external_id: "RA1".into(),
+        name: "RA".into(),
+        description: None,
+        icon_url: None,
+        unlocked: true,
+        unlocked_at: Some(1_700_000_200),
+        rarity_percent: None,
+        hidden: false,
+    }];
+    db.write(move |tx| {
+        achievements::replace_for_provider(tx, gid, "retroachievements", &ra)?;
+        achievements::clear_for_provider(tx, "steam")
+    })
+    .await
+    .unwrap();
+    let remaining = db
+        .read(move |c| achievements::list_for_game(c, gid))
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].provider, "retroachievements");
+}
+
+#[tokio::test]
+async fn session_persists_effective_home_and_config_layers_list_all_batches_scopes() {
+    let (_dir, db) = temp_db();
+    let game = sample_game("Hollow Knight");
+    let gid = game.id;
+    let mut sess = sample_session(gid, 1_700_000_000);
+    sess.effective_home = Some("/tmp/sandbox-home-a".into());
+    let sid = sess.id;
+
+    db.write(move |tx| {
+        games::insert(tx, &game)?;
+        sessions::insert(tx, &sess)?;
+        config_layers::put(
+            tx,
+            &ConfigScope::Global,
+            &ConfigPatch {
+                gamemode: Some(true),
+                ..ConfigPatch::default()
+            },
+            1_700_000_001,
+        )?;
+        config_layers::put(
+            tx,
+            &ConfigScope::Runner("proton-umu".into()),
+            &ConfigPatch {
+                esync: Some(false),
+                ..ConfigPatch::default()
+            },
+            1_700_000_001,
+        )?;
+        config_layers::put(
+            tx,
+            &ConfigScope::Game(gid),
+            &ConfigPatch {
+                sandbox_home: Some("/tmp/sandbox-home-b".into()),
+                ..ConfigPatch::default()
+            },
+            1_700_000_001,
+        )
+    })
+    .await
+    .unwrap();
+
+    let loaded = db
+        .read(move |c| sessions::get(c, sid))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded.effective_home.as_deref(),
+        Some(camino::Utf8Path::new("/tmp/sandbox-home-a"))
+    );
+
+    let all = db.read(config_layers::list_all).await.unwrap();
+    assert_eq!(all.global.as_ref().and_then(|p| p.gamemode), Some(true));
+    assert_eq!(
+        all.runners.get("proton-umu").and_then(|p| p.esync),
+        Some(false)
+    );
+    assert_eq!(
+        all.games.get(&gid).and_then(|p| p.sandbox_home.as_deref()),
+        Some(camino::Utf8Path::new("/tmp/sandbox-home-b"))
+    );
 }

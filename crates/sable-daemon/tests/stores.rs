@@ -883,11 +883,12 @@ async fn media_hardening_metadata_preservation_ra_automatch_and_concurrent_sync(
         .unwrap();
     assert!(!media_dir.join("manual-src-cover_2x3").exists());
 
-    // First metadata refresh hits 429 -> must NOT poison game_metadata with an empty row.
-    client
-        .refresh_metadata(Some("game-10".into()))
-        .await
-        .unwrap();
+    // First metadata refresh hits 429 -> must propagate the failure AND must NOT poison game_metadata.
+    let rate_limited = client.refresh_metadata(Some("game-10".into())).await;
+    assert!(
+        rate_limited.is_err(),
+        "explicit refresh must report provider failure"
+    );
     let after_429 = client.get_game("game-10".into()).await.unwrap();
     assert!(after_429.metadata.is_none());
     drop(rate_limit_guard);

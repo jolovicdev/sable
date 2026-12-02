@@ -126,8 +126,7 @@ pub async fn summaries(daemon: &Daemon) -> Result<Vec<GameSummary>, SableError> 
                 .collect();
             let tiers = metadata::list_all_tiers(c)?;
             let ach_counts = achievements::counts_by_game(c)?;
-            let global_cfg = config_layers::get(c, &ConfigScope::Global)?;
-            let mut runner_cfgs: HashMap<String, Option<ConfigPatch>> = HashMap::new();
+            let layers = config_layers::list_all(c)?;
             let mut sandbox_specs: HashMap<
                 GameId,
                 (
@@ -135,19 +134,15 @@ pub async fn summaries(daemon: &Daemon) -> Result<Vec<GameSummary>, SableError> 
                     sable_core::config::ConfigSource,
                 ),
             > = HashMap::with_capacity(all.len());
+            let defaults = ConfigPatch::builtin_defaults();
             for g in &all {
-                let key = g.runner_kind.config_key();
-                if !runner_cfgs.contains_key(&key) {
-                    let layer = config_layers::get(c, &ConfigScope::Runner(key.clone()))?;
-                    runner_cfgs.insert(key.clone(), layer);
-                }
-                let game_cfg = config_layers::get(c, &ConfigScope::Game(g.id))?;
-                let runner_cfg = runner_cfgs.get(&key).and_then(|o| o.as_ref());
+                let runner_cfg = layers.runners.get(&g.runner_kind.config_key());
+                let game_cfg = layers.games.get(&g.id);
                 let resolved = sable_core::resolve_config(
-                    &ConfigPatch::builtin_defaults(),
-                    global_cfg.as_ref(),
+                    &defaults,
+                    layers.global.as_ref(),
                     runner_cfg,
-                    game_cfg.as_ref(),
+                    game_cfg,
                     None,
                 );
                 sandbox_specs.insert(g.id, (resolved.sandbox.value, resolved.sandbox.source));

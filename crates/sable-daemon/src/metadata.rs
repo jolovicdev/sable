@@ -71,6 +71,12 @@ async fn refresh_inner(
         ..Fetcher::new(&client)
     };
     let mut steam_rate_limited = false;
+    let explicit = !skip_existing;
+    let single_game = game_ref.is_some();
+    let mut updated_any = false;
+    let mut dirty_since_emit = false;
+    let mut last_emit = std::time::Instant::now();
+    let mut first_provider_err: Option<SableError> = None;
 
     for game in target_games {
         let id = game.id;
@@ -98,6 +104,13 @@ async fn refresh_inner(
             continue;
         }
 
+        let mut game_err: Option<SableError> = None;
+        let mut record_err = |err: SableError| {
+            if game_err.is_none() {
+                game_err = Some(err);
+            }
+        };
+
         let steam_appid = match srcs
             .iter()
             .find(|s| s.provider == "steam")
@@ -105,7 +118,22 @@ async fn refresh_inner(
             .or_else(|| existing_meta.as_ref().and_then(|m| m.steam_appid.clone()))
         {
             Some(id) => Some(id),
-            None if !steam_rate_limited => fetcher.resolve_steam_appid(&game.title).await,
+            None if !steam_rate_limited => match fetcher.try_resolve_steam_appid(&game.title).await
+            {
+                Ok(id) => id,
+                Err(err) => {
+                    if is_rate_limited(&err) {
+                        tracing::warn!(
+                            "Steam Store rate-limited metadata refresh; pausing Steam requests for this batch"
+                        );
+                        steam_rate_limited = true;
+                    } else {
+                        tracing::debug!(%err, title = %game.title, "Steam store title search failed");
+                    }
+                    record_err(err);
+                    None
+                }
+            },
             None => None,
         };
 
@@ -117,7 +145,10 @@ async fn refresh_inner(
             if steam_rate_limited {
                 match fetch_protondb(&client, &protondb, appid).await {
                     Ok(p) => protondb_res = p,
-                    Err(err) => tracing::debug!(%err, %appid, "ProtonDB lookup failed"),
+                    Err(err) => {
+                        tracing::debug!(%err, %appid, "ProtonDB lookup failed");
+                        record_err(err);
+                    }
                 }
             } else {
                 let (app_r, pdb_r, deck_r) = tokio::join!(
@@ -134,11 +165,15 @@ async fn refresh_inner(
                         } else {
                             tracing::debug!(%err, %appid, "Steam appdetails lookup failed");
                         }
+                        record_err(err);
                     }
                 }
                 match pdb_r {
                     Ok(p) => protondb_res = p,
-                    Err(err) => tracing::debug!(%err, %appid, "ProtonDB lookup failed"),
+                    Err(err) => {
+                        tracing::debug!(%err, %appid, "ProtonDB lookup failed");
+                        record_err(err);
+                    }
                 }
                 match deck_r {
                     Ok(d) => deck_status = d,
@@ -147,6 +182,7 @@ async fn refresh_inner(
                             steam_rate_limited = true;
                         }
                         tracing::debug!(%err, %appid, "Steam Deck compat lookup failed");
+                        record_err(err);
                     }
                 }
             }
@@ -157,7 +193,8 @@ async fn refresh_inner(
             match fetch_gog_metadata(&client, &gog, &gog_src.external_id).await {
                 Ok(m) => gog_meta = m,
                 Err(err) => {
-                    tracing::debug!(%err, product = %gog_src.external_id, "GOG metadata lookup failed")
+                    tracing::debug!(%err, product = %gog_src.external_id, "GOG metadata lookup failed");
+                    record_err(err);
                 }
             }
         }
@@ -167,6 +204,14 @@ async fn refresh_inner(
             && protondb_res.is_none()
             && deck_status.is_none()
         {
+            if let Some(err) = game_err {
+                if explicit && single_game {
+                    return Err(err);
+                }
+                if first_provider_err.is_none() {
+                    first_provider_err = Some(err);
+                }
+            }
             continue;
         }
 
@@ -256,7 +301,19 @@ async fn refresh_inner(
             })
             .await
         {
-            Ok(true) => daemon.emit(Event::LibraryChanged { game: Some(id) }),
+            Ok(true) => {
+                updated_any = true;
+                if single_game {
+                    daemon.emit(Event::LibraryChanged { game: Some(id) });
+                } else {
+                    dirty_since_emit = true;
+                    if last_emit.elapsed() >= std::time::Duration::from_secs(1) {
+                        daemon.emit(Event::LibraryChanged { game: None });
+                        dirty_since_emit = false;
+                        last_emit = std::time::Instant::now();
+                    }
+                }
+            }
             Ok(false) => continue,
             Err(err) if is_missing_game_db_error(&err) => {
                 tracing::debug!(%err, game_id = %id, "skipping metadata update for removed game");
@@ -264,6 +321,16 @@ async fn refresh_inner(
             }
             Err(err) => return Err(err.into()),
         }
+    }
+
+    if dirty_since_emit {
+        daemon.emit(Event::LibraryChanged { game: None });
+    }
+    if explicit
+        && !updated_any
+        && let Some(err) = first_provider_err
+    {
+        return Err(err);
     }
 
     Ok(())
