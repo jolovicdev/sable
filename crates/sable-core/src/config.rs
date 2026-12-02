@@ -170,6 +170,52 @@ impl Default for SandboxSpec {
     }
 }
 
+/// Partial update to a [`SandboxSpec`]; only `Some` fields are applied.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SandboxPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolate_network: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolate_home: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only_game_dir: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_controllers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_ro_binds: Option<Vec<Utf8PathBuf>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_rw_binds: Option<Vec<Utf8PathBuf>>,
+}
+
+impl SandboxSpec {
+    pub fn apply_patch(&mut self, patch: &SandboxPatch) {
+        if let Some(v) = patch.enabled {
+            self.enabled = v;
+        }
+        if let Some(v) = patch.isolate_network {
+            self.isolate_network = v;
+        }
+        if let Some(v) = patch.isolate_home {
+            self.isolate_home = v;
+        }
+        if let Some(v) = patch.read_only_game_dir {
+            self.read_only_game_dir = v;
+        }
+        if let Some(v) = patch.allow_controllers {
+            self.allow_controllers = v;
+        }
+        if let Some(v) = &patch.extra_ro_binds {
+            self.extra_ro_binds = v.clone();
+        }
+        if let Some(v) = &patch.extra_rw_binds {
+            self.extra_rw_binds = v.clone();
+        }
+    }
+}
+
 /// Physical GPU selected for a launch, matched against Vulkan device properties.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GpuSelector {
@@ -369,6 +415,22 @@ macro_rules! config_fields {
                         $(stringify!($name) => self.$name.take().is_some(),)*
                         _ => false,
                     },
+                }
+            }
+
+            /// Copies every `Some` scalar field and map entry from `other` into `self`.
+            pub fn merge_from(&mut self, other: &Self) {
+                $(if let Some(v) = &other.$name {
+                    self.$name = Some(v.clone());
+                })*
+                for (k, v) in &other.env {
+                    self.env.insert(k.clone(), v.clone());
+                }
+                for (k, v) in &other.dll_overrides {
+                    self.dll_overrides.insert(k.clone(), *v);
+                }
+                for (k, v) in &other.runner_options {
+                    self.runner_options.insert(k.clone(), v.clone());
                 }
             }
         }

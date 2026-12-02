@@ -185,7 +185,8 @@ pub enum Message {
     ServicesLoaded(Result<Vec<ServiceStatus>, String>),
     ImportSource(ImportSource),
     ImportAll,
-    Imported(Result<ImportSummary, String>),
+    Imported(Option<u64>, Result<ImportSummary, String>),
+    DismissNotice,
     ServiceLoginOpen(String),
     ServiceLoginCancel,
     ServiceLoginInput(String),
@@ -201,7 +202,7 @@ pub enum Message {
     DoctorRun,
     DoctorLoaded(Result<DoctorReport, String>),
     GlobalLoaded(Result<GlobalLoadedPayload, String>),
-    GlobalSaved(Result<(), String>),
+    GlobalSaved(Result<Option<Box<ConfigPatch>>, String>),
     GlobalEdit(GlobalEdit),
     Capture,
     Captured(iced::window::Screenshot),
@@ -232,6 +233,8 @@ pub struct App {
     pub client: Option<Arc<Client>>,
     pub connection_error: Option<String>,
     pub games_loaded: bool,
+    pub games_refreshing: bool,
+    pub games_dirty: bool,
     pub section: Section,
     pub games: Vec<GameSummary>,
     pub filter: Filter,
@@ -265,6 +268,7 @@ pub struct App {
     pub inspector: InspectorState,
     pub artwork: ArtworkPickerState,
     pub wizard: WizardState,
+    pub import_seq: u64,
     pub services: Vec<ServiceStatus>,
     pub services_loading: bool,
     pub service_auth_open: Option<String>,
@@ -299,6 +303,8 @@ impl App {
             client: None,
             connection_error: None,
             games_loaded: false,
+            games_refreshing: false,
+            games_dirty: false,
             section: Section::Library,
             games: Vec::new(),
             filter: Filter::default(),
@@ -332,6 +338,7 @@ impl App {
             inspector: InspectorState::default(),
             artwork: ArtworkPickerState::default(),
             wizard: WizardState::default(),
+            import_seq: 0,
             services: Vec::new(),
             services_loading: false,
             service_auth_open: None,
@@ -573,10 +580,14 @@ pub(crate) fn launch_task(
     )
 }
 
-pub(crate) fn import_task(client: Arc<Client>, source: ImportSource) -> Task<Message> {
+pub(crate) fn import_task(
+    client: Arc<Client>,
+    source: ImportSource,
+    wizard_token: Option<u64>,
+) -> Task<Message> {
     Task::perform(
         async move { client.import(vec![source]).await.map_err(err) },
-        Message::Imported,
+        move |res| Message::Imported(wizard_token, res),
     )
 }
 
@@ -625,16 +636,29 @@ pub(super) fn load_global_task(client: Arc<Client>) -> Task<Message> {
     )
 }
 
-pub(super) fn save_global_task(client: Arc<Client>, patch: ConfigPatch) -> Task<Message> {
+pub(super) fn patch_global_task(
+    client: Arc<Client>,
+    set: ConfigPatch,
+    clear: Vec<String>,
+    sandbox: Option<sable_core::config::SandboxPatch>,
+    mangohud_enabled: Option<bool>,
+) -> Task<Message> {
     Task::perform(
         async move {
-            client
-                .ack(Request::SetConfig {
+            match client
+                .call(Request::PatchConfig {
                     scope: ConfigScopeRef::Global,
-                    patch,
+                    set,
+                    clear,
+                    sandbox,
+                    mangohud_enabled,
                 })
                 .await
-                .map_err(err)
+            {
+                Ok(Response::Config(c)) => Ok(c.map(Box::new)),
+                Ok(other) => Err(format!("unexpected response: {other:?}")),
+                Err(e) => Err(err(e)),
+            }
         },
         Message::GlobalSaved,
     )
@@ -697,6 +721,18 @@ pub fn load_games(client: Arc<Client>) -> Task<Message> {
         async move { client.list_games().await.map_err(err) },
         Message::Games,
     )
+}
+
+/// Coalesces overlapping library reloads: at most one `list_games` request runs at a time,
+/// and any arrival while in flight schedules one trailing refresh once it completes.
+pub(crate) fn request_games_refresh(app: &mut App, client: Arc<Client>) -> Task<Message> {
+    if app.games_refreshing {
+        app.games_dirty = true;
+        return Task::none();
+    }
+    app.games_refreshing = true;
+    app.games_dirty = false;
+    load_games(client)
 }
 
 pub fn load_detail(client: Arc<Client>, slug: String) -> Task<Message> {

@@ -82,6 +82,19 @@ pub enum Request {
         scope: ConfigScopeRef,
         patch: ConfigPatch,
     },
+    /// Atomically updates only the specified fields of a configuration layer,
+    /// returning `Response::Config` with the resulting stored layer.
+    PatchConfig {
+        scope: ConfigScopeRef,
+        #[serde(default)]
+        set: ConfigPatch,
+        #[serde(default)]
+        clear: Vec<String>,
+        #[serde(default)]
+        sandbox: Option<sable_core::config::SandboxPatch>,
+        #[serde(default)]
+        mangohud_enabled: Option<bool>,
+    },
     ResolveConfig {
         game: GameRef,
         target: Option<String>,
