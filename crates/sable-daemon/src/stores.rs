@@ -243,11 +243,50 @@ pub async fn login(daemon: &Daemon, store: &str, code: &str) -> Result<(), Sable
         }
         RETROACHIEVEMENTS_SERVICE => {
             let formatted = parse_credential_pair(code, "RetroAchievements credentials")?;
-            return secrets().await?.set(store, "credentials", &formatted).await;
+            let new_user = formatted.split_once(':').map(|(u, _)| u.to_string());
+            let prev_user = credentials_pair(RETROACHIEVEMENTS_SERVICE)
+                .await
+                .ok()
+                .flatten()
+                .map(|(u, _)| u);
+            secrets()
+                .await?
+                .set(store, "credentials", &formatted)
+                .await?;
+            if prev_user.is_some() && prev_user != new_user {
+                clear_provider_achievements(daemon, "retroachievements").await;
+            }
+            return Ok(());
         }
         STEAM_WEB_SERVICE => {
             let formatted = parse_credential_pair(code, "Steam Web API credentials")?;
-            return secrets().await?.set(store, "credentials", &formatted).await;
+            let new_id = formatted.split_once(':').map(|(u, _)| u.to_string());
+            let prev_id = credentials_pair(STEAM_WEB_SERVICE)
+                .await
+                .ok()
+                .flatten()
+                .map(|(u, _)| u);
+            secrets()
+                .await?
+                .set(store, "credentials", &formatted)
+                .await?;
+            if prev_id.is_some() && prev_id != new_id {
+                clear_provider_achievements(daemon, "steam").await;
+            }
+            return Ok(());
+        }
+        "gog" => {
+            let prev_user = gog_credentials(daemon).await.ok().flatten().map(|(_, u)| u);
+            Ctx::new(daemon)
+                .await?
+                .provider(store)?
+                .exchange_code(code.trim())
+                .await?;
+            let new_user = gog_credentials(daemon).await.ok().flatten().map(|(_, u)| u);
+            if prev_user.is_some() && prev_user != new_user {
+                clear_provider_achievements(daemon, "gog").await;
+            }
+            return Ok(());
         }
         _ => {}
     }
@@ -430,10 +469,25 @@ pub async fn list_services(daemon: &Daemon) -> Result<Vec<ServiceStatus>, SableE
     ])
 }
 
+async fn clear_provider_achievements(daemon: &Daemon, provider: &'static str) {
+    if daemon
+        .db
+        .write(move |tx| sable_db::repo::achievements::clear_for_provider(tx, provider))
+        .await
+        .is_ok()
+    {
+        daemon.emit(Event::LibraryChanged { game: None });
+    }
+}
+
 pub async fn logout(daemon: &Daemon, service: &str) -> Result<(), SableError> {
     let tools = daemon.paths.data.join("tools");
     match service {
-        "gog" => secrets().await?.delete("gog", "credentials").await,
+        "gog" => {
+            secrets().await?.delete("gog", "credentials").await?;
+            clear_provider_achievements(daemon, "gog").await;
+            Ok(())
+        }
         "itch" => secrets().await?.delete("itch", "api-key").await,
         crate::media::STEAMGRIDDB_SERVICE => {
             secrets()
@@ -445,13 +499,17 @@ pub async fn logout(daemon: &Daemon, service: &str) -> Result<(), SableError> {
             secrets()
                 .await?
                 .delete(RETROACHIEVEMENTS_SERVICE, "credentials")
-                .await
+                .await?;
+            clear_provider_achievements(daemon, "retroachievements").await;
+            Ok(())
         }
         STEAM_WEB_SERVICE => {
             secrets()
                 .await?
                 .delete(STEAM_WEB_SERVICE, "credentials")
-                .await
+                .await?;
+            clear_provider_achievements(daemon, "steam").await;
+            Ok(())
         }
         "epic" => {
             if let Some(program) = cli_stores::find_tool("legendary", &tools) {

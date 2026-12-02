@@ -40,8 +40,8 @@ pub fn replace_for_provider(
          name = excluded.name, \
          description = COALESCE(excluded.description, description), \
          icon_url = COALESCE(excluded.icon_url, icon_url), \
-         unlocked = MAX(unlocked, excluded.unlocked), \
-         unlocked_at = COALESCE(excluded.unlocked_at, unlocked_at), \
+         unlocked = excluded.unlocked, \
+         unlocked_at = CASE WHEN excluded.unlocked = 1 THEN COALESCE(excluded.unlocked_at, unlocked_at) ELSE NULL END, \
          rarity_percent = COALESCE(excluded.rarity_percent, rarity_percent), \
          hidden = excluded.hidden"
     ))?;
@@ -76,6 +76,14 @@ pub fn replace_for_provider(
             del.execute(params![&gid, provider, ext])?;
         }
     }
+    Ok(())
+}
+
+pub fn clear_for_provider(conn: &Connection, provider: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM game_achievements WHERE provider = ?1",
+        params![provider],
+    )?;
     Ok(())
 }
 
