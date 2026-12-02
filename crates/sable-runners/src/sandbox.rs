@@ -749,6 +749,31 @@ pub fn wrap_with_bwrap(
     if let Some(d) = norm_install_dir.as_deref() {
         allowed_roots.push(d);
     }
+    let already_writable =
+        |src: &Utf8Path, dst: &Utf8Path, bound_saves: &[(Utf8PathBuf, Utf8PathBuf)]| -> bool {
+            if let (Ok(rs), Ok(rd)) = (
+                src.strip_prefix(&effective_home),
+                dst.strip_prefix(&norm_host_home),
+            ) && rs == rd
+            {
+                return true;
+            }
+            if src == dst
+                && (merged_mounts
+                    .iter()
+                    .any(|(dir, rw)| *rw && src.starts_with(dir))
+                    || extra_rw.iter().any(|dir| src.starts_with(dir)))
+            {
+                return true;
+            }
+            bound_saves.iter().any(|(bs, bd)| {
+                src.strip_prefix(bs)
+                    .ok()
+                    .zip(dst.strip_prefix(bd).ok())
+                    .is_some_and(|(rs, rd)| rs == rd)
+            })
+        };
+    let mut pending_save_dirs: Vec<(Utf8PathBuf, Utf8PathBuf)> = Vec::new();
     for template in ctx.save_paths {
         let Some(src) = expand_save_template(
             template,
@@ -774,33 +799,69 @@ pub fn wrap_with_bwrap(
             );
             continue;
         }
-        if norm_install_dir.as_deref() == Some(src.as_path()) {
+        // Never bind-mount individual save files: atomic save writes (`rename` over the file)
+        // fail with EBUSY on file bind mounts. Mount the containing directory instead.
+        let is_file_target = if src.exists() {
+            !src.is_dir()
+        } else {
+            !template.ends_with('/') && src.extension().is_some()
+        };
+        let (bind_src, bind_dst) = if is_file_target {
+            let (Some(ps), Some(pd)) = (src.parent(), dst.parent()) else {
+                continue;
+            };
+            (ps.to_path_buf(), pd.to_path_buf())
+        } else {
+            (src, dst)
+        };
+        if !is_safe_under_roots(&bind_src, &allowed_roots) {
             tracing::warn!(
                 template,
-                path = %src,
-                "skipping save_path targeting install_dir directly"
+                path = %bind_src,
+                "skipping save_path directory outside allowed roots or containing symlink"
             );
             continue;
         }
-        if !src.exists() {
-            if template.ends_with('/') || src.extension().is_none() {
-                if let Err(err) = std::fs::create_dir_all(&src) {
-                    tracing::warn!(path = %src, %err, "failed to create save_path directory");
-                    continue;
-                }
-            } else {
-                continue;
-            }
+        if already_writable(&bind_src, &bind_dst, &pending_save_dirs) {
+            continue;
         }
-        if src.exists()
-            && !is_system_mounted(&src)
-            && !is_system_mounted(&dst)
-            && !is_virtual_or_tmp_root(&src)
-            && !is_virtual_or_tmp_root(&dst)
-            && !(sandbox.isolate_home && src == effective_home)
+        if norm_install_dir.as_deref() == Some(bind_src.as_path()) {
+            tracing::warn!(
+                template,
+                path = %bind_src,
+                "skipping save_path targeting read-only install_dir directly"
+            );
+            continue;
+        }
+        if !bind_src.exists()
+            && let Err(err) = std::fs::create_dir_all(&bind_src)
         {
-            push_bind(&mut args, "--bind", src.as_str(), dst.as_str());
+            tracing::warn!(path = %bind_src, %err, "failed to create save_path directory");
+            continue;
         }
+        if bind_src.is_dir()
+            && !is_system_mounted(&bind_src)
+            && !is_system_mounted(&bind_dst)
+            && !is_virtual_or_tmp_root(&bind_src)
+            && !is_virtual_or_tmp_root(&bind_dst)
+            && !(sandbox.isolate_home && bind_src == effective_home)
+        {
+            pending_save_dirs.push((bind_src, bind_dst));
+        }
+    }
+    pending_save_dirs.sort_by(|a, b| {
+        a.0.components()
+            .count()
+            .cmp(&b.0.components().count())
+            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+    });
+    let mut bound_save_dirs: Vec<(Utf8PathBuf, Utf8PathBuf)> = Vec::new();
+    for (bind_src, bind_dst) in pending_save_dirs {
+        if already_writable(&bind_src, &bind_dst, &bound_save_dirs) {
+            continue;
+        }
+        push_bind(&mut args, "--bind", bind_src.as_str(), bind_dst.as_str());
+        bound_save_dirs.push((bind_src, bind_dst));
     }
 
     // Bind non-system program binaries (emulators, AppImages, custom wrappers, reaper) and their symlink targets.

@@ -211,7 +211,12 @@ pub fn resolve_sandbox_home(
     }
 }
 
-fn resolve_sandbox_target(
+/// Resolves the active sandbox mode and effective home directory for a launch.
+///
+/// Preserves 0.1.2 semantics: when no Bubblewrap `sandbox` policy is configured
+/// (`config.sandbox.value.is_none()`), a `sandbox_home` configured at any layer
+/// (global, runner, or game) continues to redirect `HOME` directly.
+pub fn resolve_effective_home(
     game: &Game,
     program: &str,
     config: &ResolvedConfig,
@@ -234,8 +239,14 @@ fn resolve_sandbox_target(
             .filter(|s| s.isolate_home)
             .map(|_| resolve_sandbox_home(config, data_dir, &game.slug)),
         SandboxMode::HomeOnly => Some(resolve_sandbox_home(config, data_dir, &game.slug)),
-        SandboxMode::Disabled | SandboxMode::Bypass => (config.sandbox_home.source
-            >= ConfigSource::Game)
+        SandboxMode::Disabled => {
+            if config.sandbox.value.is_none() || config.sandbox_home.source >= ConfigSource::Game {
+                config.sandbox_home.value.clone()
+            } else {
+                None
+            }
+        }
+        SandboxMode::Bypass => (config.sandbox_home.source >= ConfigSource::Game)
             .then(|| config.sandbox_home.value.clone())
             .flatten(),
     };
@@ -336,7 +347,7 @@ pub fn prepare_tool(
     }
     tool.validate()?;
     let (sandbox_mode, effective_sandbox_home) =
-        resolve_sandbox_target(game, "", &config, ctx.data_dir)?;
+        resolve_effective_home(game, "", &config, ctx.data_dir)?;
     let (exe, args, working_dir) = match tool {
         WineTool::Winecfg => ("winecfg".into(), Vec::new(), plan.prefix.clone()),
         WineTool::Regedit => ("regedit".into(), Vec::new(), plan.prefix.clone()),
@@ -488,7 +499,7 @@ pub fn prepare(
     }
 
     let (sandbox_mode, effective_sandbox_home) =
-        resolve_sandbox_target(game, &spec.program, &config, ctx.data_dir)?;
+        resolve_effective_home(game, &spec.program, &config, ctx.data_dir)?;
     if game.runner_kind == RunnerKind::ProtonUmu && effective_sandbox_home.is_some() {
         spec.set_env("UMU_FOLDERS_PATH", ctx.data_dir.join("umu").as_str());
     }

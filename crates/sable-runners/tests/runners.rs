@@ -1394,7 +1394,8 @@ fn resolve_sandbox_home_global_isolation_and_prepare_tool_sandboxing() {
         fx.data.join("sandboxes/my-game")
     );
 
-    // Global sandbox_home must NOT redirect HOME for non-sandboxed or Bypass games.
+    // Upgrading from 0.1.2: global or runner `sandbox_home` with no Bubblewrap `sandbox`
+    // policy configured must continue to redirect HOME directly so saves are not lost.
     let (mut native, mut native_target) = fx.game(RunnerKind::LinuxNative);
     native.runner_kind = RunnerKind::LinuxNative;
     native_target.executable = "run.sh".into();
@@ -1407,7 +1408,76 @@ fn resolve_sandbox_home_global_isolation_and_prepare_tool_sandboxing() {
         None,
     )
     .unwrap();
-    assert!(!native_launch.spec.env.contains_key("HOME"));
+    assert_eq!(
+        native_launch
+            .spec
+            .env
+            .get("HOME")
+            .and_then(Option::as_deref),
+        Some(global_sb_home.as_str())
+    );
+    assert_eq!(
+        native_launch.effective_home.as_deref(),
+        Some(global_sb_home.as_path())
+    );
+
+    // Runner-level sandbox_home without a sandbox policy is also honored (0.1.2 behavior).
+    let runner_sb_home = fx.root.join("runner-home");
+    let runner_cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        Some(&ConfigPatch {
+            sandbox_home: Some(runner_sb_home.clone()),
+            ..ConfigPatch::default()
+        }),
+        None,
+        None,
+    );
+    let runner_launch = prepare(
+        &native,
+        &native_target,
+        runner_cfg,
+        &fx.ctx(None, None),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        runner_launch
+            .spec
+            .env
+            .get("HOME")
+            .and_then(Option::as_deref),
+        Some(runner_sb_home.as_str())
+    );
+
+    // Explicitly disabling the Bubblewrap sandbox policy prevents global sandbox_home from
+    // redirecting HOME for non-sandboxed games.
+    let global_disabled_sb = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        Some(&ConfigPatch {
+            sandbox: Some(SandboxSpec {
+                enabled: false,
+                ..SandboxSpec::default()
+            }),
+            sandbox_home: Some(global_sb_home.clone()),
+            ..ConfigPatch::default()
+        }),
+        None,
+        None,
+        None,
+    );
+    let disabled_launch = prepare(
+        &native,
+        &native_target,
+        global_disabled_sb,
+        &fx.ctx(None, None),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!disabled_launch.spec.env.contains_key("HOME"));
+    assert!(disabled_launch.effective_home.is_none());
 
     let (flatpak_game, mut flat_target) = fx.game(RunnerKind::Flatpak);
     flat_target.executable = "com.example.App".into();
@@ -1653,4 +1723,115 @@ fn sandbox_hardening_x11_home_order_nested_mounts_reaper_and_validation() {
         },
     );
     assert!(matches!(rel_err, Err(SableError::InvalidInput { .. })));
+}
+
+#[test]
+fn sandbox_save_file_allows_atomic_rename_without_ebusy() {
+    let Some(bwrap) = sable_wine::which("bwrap") else {
+        return;
+    };
+    let probe = std::process::Command::new(bwrap.as_str())
+        .args(["--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"])
+        .status();
+    if !probe.is_ok_and(|s| s.success()) {
+        return;
+    }
+
+    let fx = Fixture::new();
+    let game_dir = fx.root.join("games/save-test");
+    let game_saves = game_dir.join("saves");
+    let sandbox_home = fx.root.join("sandbox-home");
+    let home_saves = sandbox_home.join(".local/share/save-test");
+    std::fs::create_dir_all(&game_saves).unwrap();
+    std::fs::create_dir_all(&home_saves).unwrap();
+
+    let home_slot = home_saves.join("slot.sav");
+    let game_slot = game_saves.join("slot.sav");
+    std::fs::write(&home_slot, "old-home").unwrap();
+    std::fs::write(&game_slot, "old-game").unwrap();
+
+    let script = game_dir.join("save.sh");
+    let home_slot_in_sandbox = fx.home.join(".local/share/save-test/slot.sav");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nset -eu\n\
+             printf new-home > '{home}.tmp' && mv '{home}.tmp' '{home}'\n\
+             printf new-game > '{game}.tmp' && mv '{game}.tmp' '{game}'\n\
+             if touch '{ro}' 2>/dev/null; then exit 42; fi\n",
+            home = home_slot_in_sandbox,
+            game = game_slot,
+            ro = game_dir.join("should-be-ro"),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let save_paths = vec![
+        "$HOME/.local/share/save-test/slot.sav".to_string(),
+        "$GAMEDIR/saves/slot.sav".to_string(),
+    ];
+    let spec = ResolvedLaunchSpec::new(script.as_str(), &game_dir);
+    let sandbox_cfg = SandboxSpec {
+        enabled: true,
+        isolate_home: true,
+        read_only_game_dir: true,
+        ..SandboxSpec::default()
+    };
+    let ctx = SandboxMountContext {
+        host_home: &fx.home,
+        sandbox_home: Some(&sandbox_home),
+        host_env: &fx.host,
+        install_dir: Some(&game_dir),
+        working_dir: &game_dir,
+        executable: &script,
+        prefix: None,
+        runtime_dir: None,
+        save_paths: &save_paths,
+        mangohud_conf: None,
+        ntsync: false,
+        reaper: None,
+    };
+    let wrapped = sandbox::wrap_with_bwrap(&bwrap, spec, &sandbox_cfg, &ctx).unwrap();
+
+    // Neither save file may be individually file-bind-mounted.
+    assert!(
+        !wrapped.args.iter().any(|a| a.ends_with("slot.sav")),
+        "individual save file must not be bind-mounted: {:?}",
+        wrapped.args
+    );
+    // Parent directory under read-only game dir must be bound RW.
+    assert!(
+        wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--bind", game_saves.as_str(), game_saves.as_str()])
+    );
+
+    let mut cmd = std::process::Command::new(&wrapped.program);
+    cmd.args(&wrapped.args).current_dir(&wrapped.working_dir);
+    for (k, v) in &wrapped.env {
+        match v {
+            Some(val) => {
+                cmd.env(k, val);
+            }
+            None => {
+                cmd.env_remove(k);
+            }
+        }
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "bwrap save failed ({:?}): stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&home_slot).unwrap(), "new-home");
+    assert_eq!(std::fs::read_to_string(&game_slot).unwrap(), "new-game");
+    assert!(!game_dir.join("should-be-ro").exists());
 }
