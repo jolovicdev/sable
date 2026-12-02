@@ -96,7 +96,12 @@ pub fn is_supported_image(bytes: &[u8]) -> bool {
     guessed_extension(bytes).is_some()
 }
 
-fn remove_stale_kind_files(out_dir: &Utf8Path, kind: MediaKind, keep_file: &str) {
+/// Removes older cached files for `kind` in `out_dir` other than `keep_path`.
+/// Call this only after the database has committed `keep_path`.
+pub fn prune_stale(out_dir: &Utf8Path, kind: MediaKind, keep_path: &Utf8Path) {
+    let Some(keep_file) = keep_path.file_name() else {
+        return;
+    };
     let Ok(entries) = out_dir.read_dir_utf8() else {
         return;
     };
@@ -114,6 +119,7 @@ fn remove_stale_kind_files(out_dir: &Utf8Path, kind: MediaKind, keep_file: &str)
 }
 
 /// Converts `src` into Sable's cached WebP form for `kind` at `out_dir/<kind>-<hash>.webp`.
+/// Leaves any previous cached files for `kind` in place until the caller calls [`prune_stale`].
 pub fn process(
     src: &Utf8Path,
     kind: MediaKind,
@@ -148,7 +154,6 @@ pub fn process(
         let _ = std::fs::remove_file(&tmp);
         return Err(err.into());
     }
-    remove_stale_kind_files(out_dir, kind, &file_name);
     let (width, height) = shaped.dimensions();
     let (accent, secondary) = match kind {
         MediaKind::Cover | MediaKind::HeroBanner => {

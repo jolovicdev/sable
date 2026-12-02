@@ -373,3 +373,97 @@ async fn stop_during_preparation_cancels_the_launch() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!marker.exists(), "the game started after it was stopped");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarted_daemon_snapshots_launch_time_sandbox_home_after_config_change() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut env = Env::new();
+    env.start_daemon();
+    let client = env.client().await;
+    let root = Utf8PathBuf::from_path_buf(env.root.clone()).unwrap();
+    let home_a = root.join("sandbox-home-a");
+    let home_b = root.join("sandbox-home-b");
+    std::fs::create_dir_all(&home_a).unwrap();
+    std::fs::create_dir_all(&home_b).unwrap();
+    std::fs::write(home_a.join("slot.sav"), "initial-A").unwrap();
+    std::fs::write(home_b.join("slot.sav"), "stale-B").unwrap();
+
+    let game_script = root.join("save-home.sh");
+    std::fs::write(
+        &game_script,
+        "#!/bin/sh\nsleep 1.4\nprintf 'updated-A' > \"$HOME/slot.sav\"\nsleep 0.3\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&game_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let slug = add_game(&client, "Home Snap", game_script, &[]).await;
+    client
+        .ack(Request::SetConfig {
+            scope: ConfigScopeRef::Game(slug.clone()),
+            patch: ConfigPatch {
+                sandbox_home: Some(home_a.clone()),
+                save_paths: Some(vec!["$HOME/slot.sav".into()]),
+                ..ConfigPatch::default()
+            },
+        })
+        .await
+        .unwrap();
+
+    let info = client.launch(slug.clone(), None).await.unwrap();
+    // Wait until the game is running, then repoint sandbox_home to B and restart sabled.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    client
+        .ack(Request::SetConfig {
+            scope: ConfigScopeRef::Game(slug.clone()),
+            patch: ConfigPatch {
+                sandbox_home: Some(home_b.clone()),
+                save_paths: Some(vec!["$HOME/slot.sav".into()]),
+                ..ConfigPatch::default()
+            },
+        })
+        .await
+        .unwrap();
+    drop(client);
+    env.kill_daemon();
+    env.start_daemon();
+    let client = env.client().await;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = client.status().await.unwrap();
+        if !status.sessions.iter().any(|s| s.id == info.id) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "session never completed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(home_a.join("slot.sav")).unwrap(),
+        "updated-A"
+    );
+    let detail = client.get_game(slug).await.unwrap();
+    let post_exit = detail
+        .snapshots
+        .iter()
+        .find(|s| s.trigger == sable_core::records::SnapshotTrigger::PostExit)
+        .expect("missing PostExit snapshot after daemon restart");
+
+    // Corrupt home_a, restore the PostExit snapshot, and verify it captured home_a's updated save.
+    std::fs::write(home_a.join("slot.sav"), "wiped").unwrap();
+    client
+        .ack(Request::RestoreSnapshot {
+            snapshot: post_exit.id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(home_a.join("slot.sav")).unwrap(),
+        "updated-A"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home_b.join("slot.sav")).unwrap(),
+        "stale-B"
+    );
+}
