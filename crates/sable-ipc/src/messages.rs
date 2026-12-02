@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use camino::Utf8PathBuf;
-use sable_core::records::{Category, GameSource, MediaAsset, Oklch, SaveSnapshot, Session};
+use sable_core::records::{
+    Achievement, Category, GameMetadata, GameSource, MediaAsset, MediaKind, Oklch, SaveSnapshot,
+    Session,
+};
 use sable_core::{
     ConfigPatch, Game, GameId, LaunchTarget, ResolvedConfig, SableError, SessionId, SessionState,
 };
@@ -132,8 +135,63 @@ pub enum Request {
     RefreshMedia {
         game: Option<GameRef>,
     },
+    SearchArtwork {
+        query: String,
+        kind: MediaKind,
+        steam_appid: Option<String>,
+    },
+    SetMedia {
+        game: GameRef,
+        kind: MediaKind,
+        input: MediaInput,
+    },
+    RefreshMetadata {
+        game: Option<GameRef>,
+    },
+    SyncAchievements {
+        game: Option<GameRef>,
+    },
+    ListServices,
+    ServiceLogout {
+        service: String,
+    },
     Subscribe(Subscription),
     Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaInput {
+    Url(String),
+    LocalFile(Utf8PathBuf),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceKind {
+    Store,
+    Artwork,
+    Achievements,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub id: String,
+    pub name: String,
+    pub kind: ServiceKind,
+    pub connected: bool,
+    pub detail: Option<String>,
+    pub login_url: Option<String>,
+    pub hint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtworkCandidate {
+    pub url: String,
+    pub thumb_url: String,
+    pub thumb_path: Option<Utf8PathBuf>,
+    pub source: String,
+    pub title: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +253,8 @@ pub enum Response {
     LoginUrl(Option<String>),
     Executable(ExecutableInfo),
     Text(String),
+    ArtworkCandidates(Vec<ArtworkCandidate>),
+    Services(Vec<ServiceStatus>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +496,14 @@ pub struct GameSummary {
     pub providers: Vec<String>,
     pub cover: Option<MediaRef>,
     pub running: Option<SessionState>,
+    #[serde(default)]
+    pub protondb_tier: Option<String>,
+    #[serde(default)]
+    pub achievements_unlocked: u32,
+    #[serde(default)]
+    pub achievements_total: u32,
+    #[serde(default)]
+    pub sandbox_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -447,6 +515,10 @@ pub struct GameDetail {
     pub snapshots: Vec<SaveSnapshot>,
     pub media: Vec<MediaAsset>,
     pub sources: Vec<GameSource>,
+    #[serde(default)]
+    pub metadata: Option<GameMetadata>,
+    #[serde(default)]
+    pub achievements: Vec<Achievement>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,6 +624,8 @@ mod tests {
                 snapshots: vec![],
                 media: vec![],
                 sources: vec![],
+                metadata: None,
+                achievements: vec![],
             }))),
         };
         assert_eq!(round_trip(&ok), ok);

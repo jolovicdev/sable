@@ -161,3 +161,33 @@ pub struct InstallTransaction {
     pub created_at: i64,
     pub updated_at: i64,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameMetadata {
+    pub game_id: GameId,
+    pub summary: Option<String>,
+    pub developers: Vec<String>,
+    pub publishers: Vec<String>,
+    pub genres: Vec<String>,
+    pub metacritic_score: Option<i32>,
+    pub protondb_tier: Option<String>,
+    pub protondb_confidence: Option<String>,
+    pub steam_deck_status: Option<String>,
+    pub steam_appid: Option<String>,
+    pub source: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Achievement {
+    pub game_id: GameId,
+    pub provider: String,
+    pub external_id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub icon_url: Option<String>,
+    pub unlocked: bool,
+    pub unlocked_at: Option<i64>,
+    pub rarity_percent: Option<f32>,
+    pub hidden: bool,
+}

@@ -11,6 +11,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0003_managed_install_dir.sql"),
     ),
     (4, include_str!("../migrations/0004_drop_unused_tables.sql")),
+    (
+        5,
+        include_str!("../migrations/0005_metadata_and_achievements.sql"),
+    ),
 ];
 
 /// Location of the safety copy written before migrating `db_path` to `version`.

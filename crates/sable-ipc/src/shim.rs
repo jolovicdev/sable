@@ -21,6 +21,9 @@ pub const INFRASTRUCTURE_PROCESSES: &[&str] = &[
     "rundll32.exe",
     "pressure-vessel-adverb",
     "pv-bwrap",
+    "srt-bwrap",
+    "bwrap",
+    "sable-shim",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
