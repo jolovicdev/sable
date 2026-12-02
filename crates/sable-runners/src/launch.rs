@@ -173,7 +173,17 @@ fn merge_dll_overrides(existing: &str, added: &str) -> String {
     out.join(";")
 }
 
-fn apply_wine(spec: &mut ResolvedLaunchSpec, cmd: &WineCommand) -> KillCommand {
+const WINE_DEFAULT_LOG_ENV: &[(&str, &str)] = &[
+    ("DXVK_LOG_LEVEL", "warn"),
+    ("DXVK_LOG_PATH", "none"),
+    ("VKD3D_DEBUG", "warn"),
+];
+
+fn apply_wine(
+    spec: &mut ResolvedLaunchSpec,
+    cmd: &WineCommand,
+    host_env: &BTreeMap<String, String>,
+) -> KillCommand {
     spec.program = cmd.program.clone();
     spec.args = cmd.args.clone();
     for (k, v) in &cmd.env {
@@ -185,6 +195,14 @@ fn apply_wine(spec: &mut ResolvedLaunchSpec, cmd: &WineCommand) -> KillCommand {
             spec.set_env(k.clone(), merged);
         } else {
             spec.set_env(k.clone(), v.clone());
+        }
+    }
+    // Keep DXVK and vkd3d-proton warnings/errors flowing to stderr (captured by sable-shim)
+    // without dropping .log files into $GAMEDIR, while respecting user Set/Unset and host env.
+    for &(k, v) in WINE_DEFAULT_LOG_ENV {
+        if !spec.env.contains_key(k) {
+            let val = host_env.get(k).map_or(v, String::as_str);
+            spec.set_env(k, val);
         }
     }
     KillCommand {
@@ -380,7 +398,7 @@ pub fn prepare_tool(
         non_bwrap_home,
     )?;
     let cmd = wine_command(game, &config, ctx, plan, Some(verb), &exe, &args)?;
-    let drain_kill = apply_wine(&mut spec, &cmd);
+    let drain_kill = apply_wine(&mut spec, &cmd, ctx.host_env);
     if game.runner_kind == RunnerKind::ProtonUmu && effective_sandbox_home.is_some() {
         spec.set_env("UMU_FOLDERS_PATH", ctx.data_dir.join("umu").as_str());
     }
@@ -457,7 +475,7 @@ pub fn prepare(
             let plan = prefix
                 .ok_or_else(|| SableError::internal("Windows launch without a prefix plan"))?;
             let cmd = wine_command(game, &config, ctx, plan, verb, &exe, &target.args)?;
-            drain_kill = Some(apply_wine(&mut spec, &cmd));
+            drain_kill = Some(apply_wine(&mut spec, &cmd, ctx.host_env));
         }
         RunnerKind::Steam => {
             let (_, appid) = ctx.source.filter(|(p, _)| *p == "steam").ok_or_else(|| {
