@@ -42,13 +42,19 @@ pub struct LiveSession {
     control: tokio::sync::Mutex<Option<OwnedWriteHalf>>,
     started_at_ms: AtomicI64,
     prefix: Option<Utf8PathBuf>,
+    effective_home: Option<Utf8PathBuf>,
     /// Set by a stop that arrives before the shim can take it; `start` checks it
     /// before each step that brings the game closer to running.
     stop_requested: AtomicBool,
 }
 
 impl LiveSession {
-    fn new(session: &Session, game: Game, prefix: Option<Utf8PathBuf>) -> Arc<Self> {
+    fn new(
+        session: &Session,
+        game: Game,
+        prefix: Option<Utf8PathBuf>,
+        effective_home: Option<Utf8PathBuf>,
+    ) -> Arc<Self> {
         let info = SessionInfo::from_session(session, &game);
         Arc::new(Self {
             id: session.id,
@@ -63,6 +69,7 @@ impl LiveSession {
             control: tokio::sync::Mutex::new(None),
             started_at_ms: AtomicI64::new(session.started_at * 1000),
             prefix,
+            effective_home,
             stop_requested: AtomicBool::new(false),
         })
     }
@@ -251,7 +258,18 @@ async fn begin(
         failure_reason: None,
         log_path,
     };
-    let live = LiveSession::new(&session, game.clone(), prepared.prefix.clone());
+    let effective_home = Some(
+        prepared
+            .effective_home
+            .clone()
+            .unwrap_or_else(|| daemon.paths.home.clone()),
+    );
+    let live = LiveSession::new(
+        &session,
+        game.clone(),
+        prepared.prefix.clone(),
+        effective_home,
+    );
     lock(&live.runtime).config = Some(prepared.config.clone());
     {
         let mut map = lock(&daemon.sessions);
@@ -323,11 +341,63 @@ async fn take_snapshot(
     let Some(templates) = config.save_paths.value.clone() else {
         return;
     };
+    let effective_home = if let Some(home) = &live.effective_home {
+        home.clone()
+    } else {
+        let program = sable_runners::launch::effective_sandbox_program(
+            &live.game.runner_kind,
+            &daemon.runners.emulators,
+            &daemon.paths.home,
+        );
+        let sandbox_mode = match &config.sandbox.value {
+            Some(sb) => sable_runners::sandbox::check_compatibility(
+                &live.game.runner_kind,
+                program,
+                sb,
+                config.sandbox.source,
+            )
+            .unwrap_or(sable_runners::sandbox::SandboxMode::Disabled),
+            None => sable_runners::sandbox::SandboxMode::Disabled,
+        };
+        match sandbox_mode {
+            sable_runners::sandbox::SandboxMode::Bwrap
+                if config
+                    .sandbox
+                    .value
+                    .as_ref()
+                    .is_some_and(|s| s.isolate_home) =>
+            {
+                sable_runners::launch::resolve_sandbox_home(
+                    config,
+                    &daemon.paths.data,
+                    &live.game.slug,
+                )
+            }
+            sable_runners::sandbox::SandboxMode::Bwrap => daemon.paths.home.clone(),
+            sable_runners::sandbox::SandboxMode::HomeOnly => {
+                sable_runners::launch::resolve_sandbox_home(
+                    config,
+                    &daemon.paths.data,
+                    &live.game.slug,
+                )
+            }
+            sable_runners::sandbox::SandboxMode::Disabled
+            | sable_runners::sandbox::SandboxMode::Bypass => {
+                if config.sandbox_home.source >= sable_core::config::ConfigSource::Game
+                    && let Some(home) = &config.sandbox_home.value
+                {
+                    home.clone()
+                } else {
+                    daemon.paths.home.clone()
+                }
+            }
+        }
+    };
     let paths = snapshots::expand_paths(
         &templates,
         live.game.install_dir.as_deref(),
         live.prefix.as_deref(),
-        &daemon.paths.home,
+        &effective_home,
     );
     let (dir, gid, sid) = (
         daemon.paths.snapshots().join(&live.game.slug),
@@ -768,7 +838,7 @@ pub async fn reconcile(daemon: &Arc<Daemon>) -> Result<(), SableError> {
             .iter()
             .filter(|l| l.kind == sable_core::records::LeaseKind::PrefixLock)
             .find_map(|l| l.payload["prefix"].as_str().map(Utf8PathBuf::from));
-        let live = LiveSession::new(&session, game, prefix);
+        let live = LiveSession::new(&session, game, prefix, None);
         lock(&daemon.sessions).insert(session.id, live.clone());
         if let Some(tid) = session.target_id {
             let target = daemon.db.read(move |c| targets::get(c, tid)).await?;

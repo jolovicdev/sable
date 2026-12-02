@@ -1,10 +1,13 @@
 //! Decoding, resizing and WebP/PNG encoding of artwork, plus palette extraction.
 
+use std::io::Cursor;
+
 use camino::{Utf8Path, Utf8PathBuf};
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat};
 use sable_core::SableError;
 use sable_core::records::{MediaKind, Oklch};
+use sha2::{Digest, Sha256};
 
 use crate::color::{self, Palette};
 
@@ -72,7 +75,45 @@ pub fn palette_of(img: &DynamicImage) -> Palette {
     color::palette_from(dominant, secondary)
 }
 
-/// Converts `src` into Sable's cached WebP form for `kind` at `out_dir/<kind>.webp`.
+/// File extensions written for cached search thumbnails, matching `guessed_extension`.
+pub const THUMB_EXTENSIONS: &[&str] = &["jpg", "png", "webp", "gif", "ico", "bmp"];
+
+/// Guesses a real image file extension from `bytes` so decoders relying on path extensions work.
+pub fn guessed_extension(bytes: &[u8]) -> Option<&'static str> {
+    match image::guess_format(bytes).ok()? {
+        ImageFormat::Jpeg => Some("jpg"),
+        ImageFormat::Png => Some("png"),
+        ImageFormat::WebP => Some("webp"),
+        ImageFormat::Gif => Some("gif"),
+        ImageFormat::Ico => Some("ico"),
+        ImageFormat::Bmp => Some("bmp"),
+        _ => None,
+    }
+}
+
+/// Returns whether `bytes` begins with a supported image format header.
+pub fn is_supported_image(bytes: &[u8]) -> bool {
+    guessed_extension(bytes).is_some()
+}
+
+fn remove_stale_kind_files(out_dir: &Utf8Path, kind: MediaKind, keep_file: &str) {
+    let Ok(entries) = out_dir.read_dir_utf8() else {
+        return;
+    };
+    let dot_prefix = format!("{}.", kind.as_str());
+    let dash_prefix = format!("{}-", kind.as_str());
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name != keep_file
+            && (name.starts_with(&dot_prefix) || name.starts_with(&dash_prefix))
+            && entry.path().is_file()
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Converts `src` into Sable's cached WebP form for `kind` at `out_dir/<kind>-<hash>.webp`.
 pub fn process(
     src: &Utf8Path,
     kind: MediaKind,
@@ -90,8 +131,24 @@ pub fn process(
         MediaKind::Logo => fit_within(&img, 800, 400),
         MediaKind::Icon => cover_fit(&img, 256, 256),
     };
-    let path = out_dir.join(format!("{}.webp", kind.as_str()));
-    save_atomic(&shaped, &path, ImageFormat::WebP)?;
+    let mut bytes = Vec::new();
+    shaped
+        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::WebP)
+        .map_err(|e| invalid(src, e))?;
+    let hash: String = format!("{:x}", Sha256::digest(&bytes))
+        .chars()
+        .take(12)
+        .collect();
+    std::fs::create_dir_all(out_dir)?;
+    let file_name = format!("{}-{hash}.webp", kind.as_str());
+    let path = out_dir.join(&file_name);
+    let tmp = out_dir.join(format!(".{file_name}.tmp"));
+    std::fs::write(&tmp, &bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    remove_stale_kind_files(out_dir, kind, &file_name);
     let (width, height) = shaped.dimensions();
     let (accent, secondary) = match kind {
         MediaKind::Cover | MediaKind::HeroBanner => {

@@ -3,3 +3,5 @@
 pub mod color;
 pub mod fetch;
 pub mod thumbs;
+
+pub use fetch::{ArtworkQuery, Fetcher, RawArtworkCandidate, SteamSearchItem};

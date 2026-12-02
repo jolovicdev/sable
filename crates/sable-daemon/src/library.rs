@@ -8,7 +8,9 @@ use sable_core::{
     ConfigPatch, Game, GameId, InstallState, LaunchTarget, RunnerKind, SableError, SourceId,
 };
 use sable_db::repo::config_layers::{self, ConfigScope};
-use sable_db::repo::{categories, games, media, sessions, snapshots, sources, targets};
+use sable_db::repo::{
+    achievements, categories, games, media, metadata, sessions, snapshots, sources, targets,
+};
 use sable_ipc::{AddLocalGame, Event, GameDetail, GameSummary, MediaRef, SessionInfo};
 
 use crate::state::Daemon;
@@ -92,7 +94,15 @@ pub async fn register_game(
 }
 
 pub async fn summaries(daemon: &Daemon) -> Result<Vec<GameSummary>, SableError> {
-    let (all, mut game_cats, mut providers, mut covers) = daemon
+    let (
+        all,
+        mut game_cats,
+        mut providers,
+        mut covers,
+        mut tiers,
+        mut ach_counts,
+        mut sandbox_specs,
+    ) = daemon
         .db
         .read(|c| {
             let all = games::list(c)?;
@@ -114,9 +124,60 @@ pub async fn summaries(daemon: &Daemon) -> Result<Vec<GameSummary>, SableError> 
                 .iter()
                 .map(|m| (m.game_id, MediaRef::from(m)))
                 .collect();
-            Ok((all, game_cats, providers, covers))
+            let tiers = metadata::list_all_tiers(c)?;
+            let ach_counts = achievements::counts_by_game(c)?;
+            let global_cfg = config_layers::get(c, &ConfigScope::Global)?;
+            let mut runner_cfgs: HashMap<String, Option<ConfigPatch>> = HashMap::new();
+            let mut sandbox_specs: HashMap<
+                GameId,
+                (
+                    Option<sable_core::config::SandboxSpec>,
+                    sable_core::config::ConfigSource,
+                ),
+            > = HashMap::with_capacity(all.len());
+            for g in &all {
+                let key = g.runner_kind.config_key();
+                if !runner_cfgs.contains_key(&key) {
+                    let layer = config_layers::get(c, &ConfigScope::Runner(key.clone()))?;
+                    runner_cfgs.insert(key.clone(), layer);
+                }
+                let game_cfg = config_layers::get(c, &ConfigScope::Game(g.id))?;
+                let runner_cfg = runner_cfgs.get(&key).and_then(|o| o.as_ref());
+                let resolved = sable_core::resolve_config(
+                    &ConfigPatch::builtin_defaults(),
+                    global_cfg.as_ref(),
+                    runner_cfg,
+                    game_cfg.as_ref(),
+                    None,
+                );
+                sandbox_specs.insert(g.id, (resolved.sandbox.value, resolved.sandbox.source));
+            }
+            Ok((
+                all,
+                game_cats,
+                providers,
+                covers,
+                tiers,
+                ach_counts,
+                sandbox_specs,
+            ))
         })
         .await?;
+    let mut sandboxes: HashMap<GameId, bool> = HashMap::with_capacity(all.len());
+    for g in &all {
+        let program = sable_runners::launch::effective_sandbox_program(
+            &g.runner_kind,
+            &daemon.runners.emulators,
+            &daemon.paths.home,
+        );
+        let sandbox_enabled = sandbox_specs.remove(&g.id).is_some_and(|(sb_opt, src)| {
+            sb_opt.as_ref().is_some_and(|sb| {
+                sable_runners::sandbox::check_compatibility(&g.runner_kind, program, sb, src)
+                    .is_ok_and(|m| m == sable_runners::sandbox::SandboxMode::Bwrap)
+            })
+        });
+        sandboxes.insert(g.id, sandbox_enabled);
+    }
     let running: HashMap<GameId, _> = daemon
         .live_sessions()
         .iter()
@@ -125,30 +186,38 @@ pub async fn summaries(daemon: &Daemon) -> Result<Vec<GameSummary>, SableError> 
         .collect();
     Ok(all
         .into_iter()
-        .map(|g| GameSummary {
-            categories: game_cats.remove(&g.id).unwrap_or_default(),
-            providers: providers.remove(&g.id).unwrap_or_default(),
-            cover: covers.remove(&g.id),
-            running: running.get(&g.id).copied(),
-            id: g.id,
-            slug: g.slug,
-            title: g.title,
-            sort_title: g.sort_title,
-            runner_kind: g.runner_kind.as_string(),
-            platform: g.platform,
-            install_state: g.install_state,
-            playtime_seconds: g.playtime_seconds,
-            last_played_at: g.last_played_at,
-            release_year: g.release_year,
-            favorite: g.favorite,
-            hidden: g.hidden,
+        .map(|g| {
+            let (achievements_unlocked, achievements_total) =
+                ach_counts.remove(&g.id).unwrap_or((0, 0));
+            GameSummary {
+                categories: game_cats.remove(&g.id).unwrap_or_default(),
+                providers: providers.remove(&g.id).unwrap_or_default(),
+                cover: covers.remove(&g.id),
+                running: running.get(&g.id).copied(),
+                protondb_tier: tiers.remove(&g.id),
+                achievements_unlocked,
+                achievements_total,
+                sandbox_enabled: sandboxes.remove(&g.id).unwrap_or(false),
+                id: g.id,
+                slug: g.slug,
+                title: g.title,
+                sort_title: g.sort_title,
+                runner_kind: g.runner_kind.as_string(),
+                platform: g.platform,
+                install_state: g.install_state,
+                playtime_seconds: g.playtime_seconds,
+                last_played_at: g.last_played_at,
+                release_year: g.release_year,
+                favorite: g.favorite,
+                hidden: g.hidden,
+            }
         })
         .collect())
 }
 
 pub async fn detail(daemon: &Daemon, game: Game) -> Result<GameDetail, SableError> {
     let id = game.id;
-    let (targets, history, categories, snapshots, media, sources) = daemon
+    let (targets, history, categories, snapshots, media, sources, meta, achs) = daemon
         .db
         .read(move |c| {
             Ok((
@@ -158,6 +227,8 @@ pub async fn detail(daemon: &Daemon, game: Game) -> Result<GameDetail, SableErro
                 snapshots::list_for_game(c, id)?,
                 media::list_for_game(c, id)?,
                 sources::list_for_game(c, id)?,
+                metadata::get(c, id)?,
+                achievements::list_for_game(c, id)?,
             ))
         })
         .await?;
@@ -177,6 +248,8 @@ pub async fn detail(daemon: &Daemon, game: Game) -> Result<GameDetail, SableErro
         snapshots,
         media,
         sources,
+        metadata: meta,
+        achievements: achs,
     })
 }
 
