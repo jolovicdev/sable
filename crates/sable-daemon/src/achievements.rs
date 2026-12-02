@@ -2,13 +2,15 @@
 
 use std::collections::HashMap;
 
+use camino::Utf8PathBuf;
 use sable_core::records::GameSource;
 use sable_core::{GameId, SableError, SourceId};
-use sable_db::repo::{achievements, games, metadata, sources};
+use sable_db::repo::{achievements, games, metadata, sources, targets};
 use sable_ipc::Event;
 use sable_providers::achievements::{
     fetch_gog_achievements, fetch_ra_achievements, fetch_ra_game_list, fetch_steam_global_rarity,
-    fetch_steam_web_achievements, match_ra_game_id, ra_console_id, read_steam_local_achievements,
+    fetch_steam_web_achievements, match_ra_game_id, ra_console_id, read_gse_local_achievements,
+    read_steam_local_achievements,
 };
 
 use crate::paths::env_or;
@@ -119,6 +121,48 @@ pub async fn sync(daemon: &Daemon, game_ref: Option<&str>) -> Result<(), SableEr
                 })
                 .await
                 .map_err(SableError::internal)?;
+            }
+            if items.is_empty() {
+                let mut dirs: Vec<Utf8PathBuf> = Vec::new();
+                if let Ok(tgts) = daemon.db.read(move |c| targets::list_for_game(c, id)).await {
+                    for t in tgts {
+                        let exe = t.resolved_executable(game.install_dir.as_deref());
+                        if let Some(parent) = exe.parent()
+                            && !parent.as_str().is_empty()
+                        {
+                            let p = parent.to_path_buf();
+                            if !dirs.contains(&p) {
+                                dirs.push(p);
+                            }
+                        }
+                    }
+                }
+                if let Some(install_dir) = &game.install_dir
+                    && !dirs.contains(install_dir)
+                {
+                    dirs.push(install_dir.clone());
+                }
+                let prefix = if game.runner_kind.uses_wine() {
+                    daemon
+                        .resolve_config(&game, None)
+                        .await
+                        .ok()
+                        .map(|cfg| {
+                            cfg.prefix_path
+                                .value
+                                .unwrap_or_else(|| daemon.paths.prefixes().join(&game.slug))
+                        })
+                } else {
+                    None
+                };
+                if !dirs.is_empty() {
+                    let appid_clone = appid.clone();
+                    items = tokio::task::spawn_blocking(move || {
+                        read_gse_local_achievements(&dirs, prefix.as_deref(), &appid_clone, id)
+                    })
+                    .await
+                    .map_err(SableError::internal)?;
+                }
             }
 
             if !items.is_empty() {
