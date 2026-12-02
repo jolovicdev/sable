@@ -6,6 +6,7 @@ pub mod focus;
 pub mod format;
 pub mod gamepad;
 pub mod hero;
+pub mod icons;
 pub mod inspector;
 pub mod model;
 pub mod panel_view;

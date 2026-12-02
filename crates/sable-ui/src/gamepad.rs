@@ -37,6 +37,7 @@ impl Family {
             (_, Pad::Search) => "Y",
             (_, Pad::PrevTab) => "LB",
             (_, Pad::NextTab) => "RB",
+            (_, Pad::Guide) => "Menu",
             _ => "",
         }
     }
@@ -72,7 +73,7 @@ fn map(button: gilrs::Button) -> Option<Pad> {
         North => Pad::Search,
         LeftTrigger => Pad::PrevTab,
         RightTrigger => Pad::NextTab,
-        Mode => Pad::Guide,
+        Mode | Start => Pad::Guide,
         _ => return None,
     })
 }

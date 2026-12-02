@@ -1,8 +1,8 @@
-//! Design tokens and widget styles.
+//! Obsidian-ink design tokens and widget styles.
 //!
-//! A dark gallery surface where artwork supplies the colour. Two type families
-//! (Inter for interface text, JetBrains Mono for logs, paths and environment
-//! values), three body sizes, and hairline dividers instead of nested boxes.
+//! Two type families (Inter with tabular figures for UI, JetBrains Mono only for
+//! filesystem paths, logs and environment values), three body sizes (`17`, `14`,
+//! `13` px) plus exempt display/page titles, and crisp specular hairlines.
 
 use iced::widget::{button, container, overlay, pick_list, scrollable, text_input, toggler};
 use iced::{Background, Border, Color, Font, Gradient, Shadow, Theme, Vector, font, gradient};
@@ -14,35 +14,54 @@ pub const fn hex(rgb: u32) -> Color {
         (rgb & 0xff) as f32 / 255.0,
     )
 }
+
 pub const fn white(a: f32) -> Color {
     Color::from_rgba(1.0, 1.0, 1.0, a)
 }
+
 pub const fn black(a: f32) -> Color {
     Color::from_rgba(0.0, 0.0, 0.0, a)
 }
 
-pub const CANVAS: Color = hex(0x0B0D10);
-pub const SIDEBAR: Color = hex(0x0F1217);
-pub const CARD: Color = hex(0x151922);
-pub const ELEVATED: Color = hex(0x181D27);
-pub const HAIRLINE: Color = white(0.07);
-pub const TEXT: Color = hex(0xF2F4F8);
-pub const TEXT_SECONDARY: Color = hex(0x9AA3B2);
-pub const TEXT_MUTED: Color = hex(0x6E788C);
-pub const ACCENT_DEFAULT: Color = hex(0x7AA2F7);
-pub const RUNNING: Color = hex(0x3ECF8E);
-pub const INSTALLING: Color = hex(0xF5A623);
-pub const ERROR: Color = hex(0xF25F5C);
-pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/dev.sable.Launcher.png");
-pub const SCRIM: Color = Color::from_rgba(0.02, 0.02, 0.03, 0.62);
+pub const CANVAS: Color = hex(0x090B10);
+pub const SIDEBAR: Color = hex(0x0D1017);
+pub const RAIL: Color = SIDEBAR;
+pub const SURFACE: Color = hex(0x131722);
+pub const CARD: Color = SURFACE;
+pub const SURFACE_ALT: Color = hex(0x181D2B);
+pub const ELEVATED: Color = hex(0x151A26);
+pub const BORDER: Color = white(0.08);
+pub const BORDER_STRONG: Color = white(0.16);
+pub const HAIRLINE: Color = BORDER;
 
-/// Body type scale. Hierarchy comes from weight and colour, not extra sizes.
-pub const SIZE_HEADING: f32 = 18.0;
+pub const TEXT: Color = hex(0xF3F5FA);
+pub const TEXT_MUTED: Color = hex(0x98A2B8);
+pub const TEXT_SUBTLE: Color = hex(0x68738A);
+pub const TEXT_SECONDARY: Color = TEXT_MUTED;
+
+pub const ACCENT_DEFAULT: Color = hex(0x4F8CFF);
+pub const RUNNING: Color = hex(0x34D399);
+pub const PASS: Color = RUNNING;
+pub const WARN: Color = hex(0xFBBF24);
+pub const INSTALLING: Color = WARN;
+pub const ERROR: Color = hex(0xF87171);
+pub const SANDBOX: Color = hex(0x38BDF8);
+
+pub const PROTON_PLATINUM: Color = hex(0xA5F3FC);
+pub const PROTON_GOLD: Color = hex(0xFBBF24);
+pub const PROTON_SILVER: Color = hex(0xCBD5E1);
+pub const PROTON_BRONZE: Color = hex(0xFB923C);
+pub const PROTON_BORKED: Color = hex(0xF87171);
+
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/dev.sable.Launcher.png");
+pub const SCRIM: Color = Color::from_rgba(0.02, 0.02, 0.04, 0.72);
+
+pub const SIZE_HEADING: f32 = 17.0;
 pub const SIZE_BODY: f32 = 14.0;
-pub const SIZE_META: f32 = 13.0;
-pub const SIZE_TABLE: f32 = 12.0;
-pub const SIZE_WORDMARK: f32 = 20.0;
-pub const SIZE_DISPLAY: f32 = 48.0;
+pub const SIZE_SM: f32 = 13.0;
+pub const SIZE_WORDMARK: f32 = 19.0;
+pub const SIZE_PAGE_TITLE: f32 = 24.0;
+pub const SIZE_DISPLAY: f32 = 36.0;
 
 pub const FONTS: &[&[u8]] = &[
     include_bytes!("../../../assets/fonts/Inter-Regular.ttf"),
@@ -70,10 +89,26 @@ pub fn theme(accent: Color) -> Theme {
         text: TEXT,
         primary: accent,
         success: RUNNING,
-        warning: INSTALLING,
+        warning: WARN,
         danger: ERROR,
     };
     Theme::custom("Sable", p)
+}
+
+pub fn protondb_color(tier: &str) -> Color {
+    match tier.to_ascii_lowercase().as_str() {
+        "platinum" => PROTON_PLATINUM,
+        "gold" => PROTON_GOLD,
+        "silver" => PROTON_SILVER,
+        "bronze" => PROTON_BRONZE,
+        "borked" => PROTON_BORKED,
+        _ => TEXT_MUTED,
+    }
+}
+
+pub fn on_accent(c: Color) -> Color {
+    let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    if lum > 0.36 { CANVAS } else { TEXT }
 }
 
 fn border(color: Color, width: f32, radius: f32) -> Border {
@@ -113,6 +148,10 @@ pub fn panel(
     }
 }
 
+pub fn surface_card() -> impl Fn(&Theme) -> container::Style {
+    panel(Some(SURFACE), (BORDER, 1.0, 10.0), None)
+}
+
 pub fn box_bg(bg: Option<Color>, radius: f32) -> impl Fn(&Theme) -> container::Style {
     panel(bg, (Color::TRANSPARENT, 0.0, radius), None)
 }
@@ -133,21 +172,32 @@ pub fn fade<const N: usize>(stops: [(f32, Color); N]) -> impl Fn(&Theme) -> cont
 
 pub fn progress_bar(_: &Theme) -> iced::widget::progress_bar::Style {
     iced::widget::progress_bar::Style {
-        background: white(0.06).into(),
-        bar: INSTALLING.into(),
-        border: border(Color::TRANSPARENT, 0.0, 2.0),
+        background: white(0.08).into(),
+        bar: ACCENT_DEFAULT.into(),
+        border: border(Color::TRANSPARENT, 0.0, 3.0),
+    }
+}
+
+pub fn progress_bar_colored(color: Color) -> impl Fn(&Theme) -> iced::widget::progress_bar::Style {
+    move |_| iced::widget::progress_bar::Style {
+        background: white(0.08).into(),
+        bar: color.into(),
+        border: border(Color::TRANSPARENT, 0.0, 3.0),
     }
 }
 
 #[derive(Clone, Copy)]
 pub enum Btn {
     Quiet(bool),
+    Surface,
     Search,
     Primary(Color),
+    Danger,
     Segment(bool),
     Tab(bool),
     Row(bool, Color),
     Nav(bool),
+    PlayPill,
 }
 
 pub fn btn_style(kind: Btn) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -161,48 +211,127 @@ pub fn btn_ring(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     use button::Status::*;
     move |_, st| {
-        let (hov, press) = (matches!(st, Hovered), matches!(st, Hovered | Pressed));
-        let fg_if = |on| if on { TEXT } else { TEXT_SECONDARY };
-        let (bg, fg, radius) = match kind {
-            Btn::Quiet(a) => ((press && !a).then(|| white(0.04)), fg_if(a || press), 6.0),
-            Btn::Search => (Some(white(0.04)), fg_if(press), 8.0),
+        let (hov, press) = (matches!(st, Hovered), matches!(st, Pressed));
+        let fg_if = |on| if on { TEXT } else { TEXT_MUTED };
+        let (bg, fg, radius, border_col, border_w) = match kind {
+            Btn::Quiet(a) => (
+                if a {
+                    Some(white(0.09))
+                } else if press {
+                    Some(white(0.08))
+                } else if hov {
+                    Some(white(0.05))
+                } else {
+                    None
+                },
+                fg_if(a || hov || press),
+                8.0,
+                if a { BORDER_STRONG } else { Color::TRANSPARENT },
+                if a { 1.0 } else { 0.0 },
+            ),
+            Btn::Surface => (
+                Some(if press {
+                    SURFACE_ALT
+                } else if hov {
+                    hex(0x1E2536)
+                } else {
+                    SURFACE
+                }),
+                TEXT,
+                8.0,
+                if hov { BORDER_STRONG } else { BORDER },
+                1.0,
+            ),
+            Btn::Search => (
+                Some(if hov { white(0.06) } else { white(0.04) }),
+                fg_if(hov || press),
+                8.0,
+                BORDER,
+                1.0,
+            ),
             Btn::Primary(c) => {
-                let a = match st {
-                    Active => c.a,
-                    Hovered => 0.9,
-                    Pressed => 0.8,
-                    Disabled => 0.4,
+                let bg = match st {
+                    Active => c,
+                    Hovered => mix(c, TEXT, 0.12),
+                    Pressed => mix(c, CANVAS, 0.15),
+                    Disabled => Color { a: 0.4, ..c },
                 };
-                (Some(Color { a, ..c }), CANVAS, 8.0)
+                (Some(bg), on_accent(c), 8.0, Color::TRANSPARENT, 0.0)
+            }
+            Btn::Danger => {
+                let bg = match st {
+                    Active => Color { a: 0.16, ..ERROR },
+                    Hovered => Color { a: 0.26, ..ERROR },
+                    Pressed => Color { a: 0.34, ..ERROR },
+                    Disabled => Color { a: 0.08, ..ERROR },
+                };
+                (Some(bg), ERROR, 8.0, Color { a: 0.35, ..ERROR }, 1.0)
             }
             Btn::Segment(s) => {
                 let c = if s {
-                    white(0.10)
+                    SURFACE_ALT
                 } else if hov {
-                    white(0.04)
+                    white(0.05)
                 } else {
                     Color::TRANSPARENT
                 };
-                (Some(c), fg_if(s), 6.0)
+                (
+                    Some(c),
+                    fg_if(s || hov),
+                    6.0,
+                    if s { BORDER_STRONG } else { Color::TRANSPARENT },
+                    if s { 1.0 } else { 0.0 },
+                )
             }
-            Btn::Tab(a) => (None, fg_if(a || hov), 0.0),
+            Btn::Tab(a) => (None, fg_if(a || hov), 0.0, Color::TRANSPARENT, 0.0),
             Btn::Row(s, c) => (
                 if s {
-                    Some(Color { a: 0.14, ..c })
+                    Some(Color { a: 0.15, ..c })
+                } else if hov {
+                    Some(white(0.04))
                 } else {
-                    hov.then(|| white(0.04))
+                    None
                 },
                 TEXT,
-                6.0,
+                8.0,
+                if s {
+                    Color { a: 0.35, ..c }
+                } else {
+                    Color::TRANSPARENT
+                },
+                if s { 1.0 } else { 0.0 },
             ),
-            Btn::Nav(a) => ((!a && hov).then(|| white(0.035)), fg_if(a), 6.0),
+            Btn::Nav(a) => (
+                if a {
+                    Some(white(0.08))
+                } else if hov {
+                    Some(white(0.04))
+                } else {
+                    None
+                },
+                fg_if(a || hov),
+                8.0,
+                Color::TRANSPARENT,
+                0.0,
+            ),
+            Btn::PlayPill => (
+                Some(if press {
+                    Color::from_rgba(0.05, 0.07, 0.10, 0.92)
+                } else if hov {
+                    Color::from_rgba(0.08, 0.10, 0.15, 0.88)
+                } else {
+                    Color::from_rgba(0.05, 0.07, 0.10, 0.76)
+                }),
+                TEXT,
+                22.0,
+                BORDER_STRONG,
+                1.0,
+            ),
         };
         let b = if focused {
-            border(ring, 2.0, 8.0)
-        } else if matches!(kind, Btn::Search) {
-            border(HAIRLINE, 1.0, 8.0)
+            border(ring, 2.0, radius)
         } else {
-            border(Color::TRANSPARENT, 0.0, radius)
+            border(border_col, border_w, radius)
         };
         button::Style {
             background: bg.map(Into::into),
@@ -217,12 +346,29 @@ pub fn btn_ring(
 pub fn search_field(_: &Theme, status: text_input::Status) -> text_input::Style {
     let f = matches!(status, text_input::Status::Focused { .. });
     text_input::Style {
-        background: white(if f { 0.06 } else { 0.04 }).into(),
-        border: border(if f { white(0.16) } else { HAIRLINE }, 1.0, 8.0),
+        background: if f { SURFACE_ALT } else { SURFACE }.into(),
+        border: border(if f { ACCENT_DEFAULT } else { BORDER }, 1.0, 8.0),
         icon: TEXT_MUTED,
-        placeholder: TEXT_MUTED,
+        placeholder: TEXT_SUBTLE,
         value: TEXT,
-        selection: Color::from_rgba(0.48, 0.64, 0.97, 0.35),
+        selection: Color {
+            a: 0.32,
+            ..ACCENT_DEFAULT
+        },
+    }
+}
+
+pub fn bare_input(_: &Theme, _: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Color::TRANSPARENT.into(),
+        border: Border::default(),
+        icon: TEXT_MUTED,
+        placeholder: TEXT_SUBTLE,
+        value: TEXT,
+        selection: Color {
+            a: 0.32,
+            ..ACCENT_DEFAULT
+        },
     }
 }
 
@@ -232,7 +378,7 @@ pub fn scrollbar(_: &Theme, status: scrollable::Status) -> scrollable::Style {
         background: None,
         border: Border::default(),
         scroller: scrollable::Scroller {
-            background: white(if active { 0.18 } else { 0.08 }).into(),
+            background: white(if active { 0.22 } else { 0.10 }).into(),
             border: border(Color::TRANSPARENT, 0.0, 4.0),
         },
     };
@@ -240,7 +386,7 @@ pub fn scrollbar(_: &Theme, status: scrollable::Status) -> scrollable::Style {
         background: ELEVATED.into(),
         border: Border::default(),
         shadow: Shadow::default(),
-        icon: TEXT_SECONDARY,
+        icon: TEXT_MUTED,
     };
     scrollable::Style {
         container: Default::default(),
@@ -282,45 +428,53 @@ pub fn dropdown(_: &Theme, status: pick_list::Status) -> pick_list::Style {
     );
     pick_list::Style {
         text_color: TEXT,
-        placeholder_color: TEXT_MUTED,
-        handle_color: TEXT_SECONDARY,
-        background: white(if h { 0.07 } else { 0.04 }).into(),
-        border: border(if h { white(0.14) } else { HAIRLINE }, 1.0, 8.0),
+        placeholder_color: TEXT_SUBTLE,
+        handle_color: TEXT_MUTED,
+        background: if h { SURFACE_ALT } else { SURFACE }.into(),
+        border: border(if h { BORDER_STRONG } else { BORDER }, 1.0, 8.0),
     }
 }
 
 pub fn dropdown_menu(accent: Color) -> impl Fn(&Theme) -> overlay::menu::Style {
     move |_| overlay::menu::Style {
         background: ELEVATED.into(),
-        border: border(white(0.10), 1.0, 8.0),
-        text_color: TEXT_SECONDARY,
+        border: border(BORDER_STRONG, 1.0, 8.0),
+        text_color: TEXT_MUTED,
         selected_text_color: TEXT,
-        selected_background: Color { a: 0.18, ..accent }.into(),
-        shadow: shadow(0.5, 0.0, 12.0, 32.0),
+        selected_background: Color { a: 0.20, ..accent }.into(),
+        shadow: shadow(0.55, 0.0, 12.0, 32.0),
     }
 }
 
 pub fn switch(accent: Color) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
     use toggler::Status::*;
     move |_, st| {
-        let on = matches!(
-            st,
-            Active { is_toggled: true } | Hovered { is_toggled: true }
-        );
-        let hov = matches!(st, Hovered { .. });
-        let bg = if on {
-            accent
+        let (on, disabled, hov) = match st {
+            Active { is_toggled } => (is_toggled, false, false),
+            Hovered { is_toggled } => (is_toggled, false, true),
+            Disabled { is_toggled } => (is_toggled, true, false),
+        };
+        let bg = match (on, disabled) {
+            (true, false) => accent,
+            (true, true) => Color { a: 0.40, ..accent },
+            (false, false) => white(if hov { 0.18 } else { 0.12 }),
+            (false, true) => white(0.07),
+        };
+        let fg = if disabled {
+            TEXT_SUBTLE
+        } else if on {
+            on_accent(accent)
         } else {
-            white(if hov { 0.16 } else { 0.10 })
+            TEXT
         };
         toggler::Style {
             background: bg.into(),
             background_border_width: 0.0,
             background_border_color: Color::TRANSPARENT,
-            foreground: if on { CANVAS } else { TEXT_SECONDARY }.into(),
+            foreground: fg.into(),
             foreground_border_width: 0.0,
             foreground_border_color: Color::TRANSPARENT,
-            text_color: None,
+            text_color: Some(if disabled { TEXT_SUBTLE } else { TEXT }),
             border_radius: None,
             padding_ratio: 0.18,
         }

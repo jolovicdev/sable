@@ -1,18 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1b2030"/>
-      <stop offset="1" stop-color="#0b0d10"/>
+      <stop offset="0%" stop-color="#1D222D"/>
+      <stop offset="100%" stop-color="#0E1117"/>
     </linearGradient>
-    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#9ab8fa"/>
-      <stop offset="1" stop-color="#5f82d8"/>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+    <linearGradient id="wing-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#C6CFE0"/>
+      <stop offset="100%" stop-color="#9CA7BC"/>
+    </linearGradient>
+    <linearGradient id="wing-shadow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8A95AA"/>
+      <stop offset="100%" stop-color="#687388"/>
+    </linearGradient>
+    <linearGradient id="bridge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7F9FC"/>
+      <stop offset="100%" stop-color="#D9E0EE"/>
     </linearGradient>
   </defs>
   <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
-  <rect x="8.5" y="8.5" width="111" height="111" rx="27.5" fill="none" stroke="#ffffff" stroke-opacity="0.08"/>
-  <!-- A sable's silhouette reduced to its arc: long body and tail curling into an S. -->
-  <path d="M86 38c-8-6-24-7-33 0-10 8-6 19 6 23l12 4c12 4 15 15 5 23-9 7-25 6-33-1"
-        fill="none" stroke="url(#mark)" stroke-width="12" stroke-linecap="round"/>
-  <circle cx="89" cy="36" r="5" fill="#f2f4f8"/>
+  <rect x="8.5" y="8.5" width="111" height="111" rx="27.5" fill="none" stroke="url(#rim)" stroke-width="1"/>
+  <!-- Geometric Sable S: heraldic obsidian & argent on an exact 2:1 isometric grid. -->
+  <!-- Upper recessed chevron (full base avoids center subpixel seam) -->
+  <polygon points="64,23 96,39 78,48 64,41 50,48 32,39" fill="url(#wing-light)"/>
+  <polygon points="64,23 32,39 32,44 48,52 50,48 64,41" fill="url(#wing-shadow)"/>
+  <!-- Lower recessed chevron (180-degree rotational symmetry) -->
+  <polygon points="64,105 32,89 50,80 64,87 78,80 96,89" fill="url(#wing-light)"/>
+  <polygon points="64,105 96,89 96,84 80,76 78,80 64,87" fill="url(#wing-shadow)"/>
+  <!-- Forward alabaster bridge -->
+  <polygon points="32,39 96,71 96,89 32,57" fill="url(#bridge)"/>
 </svg>

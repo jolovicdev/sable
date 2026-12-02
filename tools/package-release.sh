@@ -33,6 +33,8 @@ root="$stage/$pkg"
 install -Dm755 "$rel/sable" "$rel/sabled" "$rel/sable-cli" "$shim" -t "$root/bin"
 install -Dm644 assets/desktop/dev.sable.Launcher.desktop -t "$root/share/applications"
 install -Dm644 assets/icons/dev.sable.Launcher.svg "$root/share/icons/hicolor/scalable/apps/dev.sable.Launcher.svg"
+install -Dm644 assets/icons/dev.sable.Launcher.png "$root/share/icons/hicolor/128x128/apps/dev.sable.Launcher.png"
+install -Dm644 assets/icons/dev.sable.Launcher-512.png "$root/share/icons/hicolor/512x512/apps/dev.sable.Launcher.png"
 install -Dm644 assets/metainfo/dev.sable.Launcher.metainfo.xml -t "$root/share/metainfo"
 install -Dm644 assets/systemd/sabled.service assets/systemd/sabled.socket -t "$root/lib/systemd/user"
 install -Dm644 LICENSE README.md -t "$root"
@@ -46,6 +48,10 @@ install -Dm755 "$dir"/bin/sable "$dir"/bin/sabled "$dir"/bin/sable-cli "$dir"/bi
 install -Dm644 "$dir/share/applications/dev.sable.Launcher.desktop" -t "$prefix/share/applications"
 install -Dm644 "$dir/share/icons/hicolor/scalable/apps/dev.sable.Launcher.svg" \
   "$prefix/share/icons/hicolor/scalable/apps/dev.sable.Launcher.svg"
+install -Dm644 "$dir/share/icons/hicolor/128x128/apps/dev.sable.Launcher.png" \
+  "$prefix/share/icons/hicolor/128x128/apps/dev.sable.Launcher.png"
+install -Dm644 "$dir/share/icons/hicolor/512x512/apps/dev.sable.Launcher.png" \
+  "$prefix/share/icons/hicolor/512x512/apps/dev.sable.Launcher.png"
 install -Dm644 "$dir/share/metainfo/dev.sable.Launcher.metainfo.xml" -t "$prefix/share/metainfo"
 echo "Installed Sable to $prefix"
 EOF
@@ -59,6 +65,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   install -Dm755 "$rel/sable" "$rel/sabled" "$rel/sable-cli" "$shim" -t "$deb/usr/bin"
   install -Dm644 assets/desktop/dev.sable.Launcher.desktop -t "$deb/usr/share/applications"
   install -Dm644 assets/icons/dev.sable.Launcher.svg "$deb/usr/share/icons/hicolor/scalable/apps/dev.sable.Launcher.svg"
+  install -Dm644 assets/icons/dev.sable.Launcher.png "$deb/usr/share/icons/hicolor/128x128/apps/dev.sable.Launcher.png"
+  install -Dm644 assets/icons/dev.sable.Launcher-512.png "$deb/usr/share/icons/hicolor/512x512/apps/dev.sable.Launcher.png"
   install -Dm644 assets/metainfo/dev.sable.Launcher.metainfo.xml -t "$deb/usr/share/metainfo"
   install -Dm644 assets/systemd/sabled.service assets/systemd/sabled.socket -t "$deb/usr/lib/systemd/user"
   install -Dm644 LICENSE "$deb/usr/share/doc/sable/copyright"

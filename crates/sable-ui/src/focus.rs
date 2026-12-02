@@ -10,8 +10,8 @@ pub enum Dir {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Zone {
-    /// Library sidebar entry.
-    Sidebar(usize),
+    /// Top Deck scope pill.
+    Scope(usize),
     /// Cover in the grid (index into the visible list).
     Grid(usize),
     /// Game detail: the primary action, the inspect action, or a tab.
@@ -25,7 +25,7 @@ pub enum Zone {
 /// What is on screen, so movement never lands on something that is not there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
-    pub sidebar_items: usize,
+    pub scope_items: usize,
     pub grid_items: usize,
     pub columns: usize,
     pub tabs: usize,
@@ -36,17 +36,15 @@ pub struct Layout {
 pub fn step(from: Zone, dir: Dir, l: &Layout) -> Zone {
     let cols = l.columns.max(1);
     match (from, dir) {
-        (Zone::Sidebar(i), Dir::Up) => Zone::Sidebar(i.saturating_sub(1)),
-        (Zone::Sidebar(i), Dir::Down) => {
-            Zone::Sidebar((i + 1).min(l.sidebar_items.saturating_sub(1)))
-        }
-        (Zone::Sidebar(_), Dir::Right) if l.grid_items > 0 => Zone::Grid(0),
-        (Zone::Sidebar(i), _) => Zone::Sidebar(i),
+        (Zone::Scope(i), Dir::Left) => Zone::Scope(i.saturating_sub(1)),
+        (Zone::Scope(i), Dir::Right) => Zone::Scope((i + 1).min(l.scope_items.saturating_sub(1))),
+        (Zone::Scope(_), Dir::Down) if l.grid_items > 0 => Zone::Grid(0),
+        (Zone::Scope(i), _) => Zone::Scope(i),
 
-        (Zone::Grid(i), Dir::Left) if i % cols == 0 => Zone::Sidebar(0),
-        (Zone::Grid(i), Dir::Left) => Zone::Grid(i - 1),
+        (Zone::Grid(i), Dir::Left) if i > 0 => Zone::Grid(i - 1),
         (Zone::Grid(i), Dir::Right) => Zone::Grid((i + 1).min(l.grid_items.saturating_sub(1))),
         (Zone::Grid(i), Dir::Up) if i >= cols => Zone::Grid(i - cols),
+        (Zone::Grid(_), Dir::Up) if l.scope_items > 0 => Zone::Scope(0),
         (Zone::Grid(i), Dir::Down) if i + cols < l.grid_items => Zone::Grid(i + cols),
         (Zone::Grid(i), Dir::Down) if (i / cols + 1) * cols < l.grid_items => {
             Zone::Grid(l.grid_items - 1)
@@ -79,23 +77,23 @@ mod tests {
 
     fn layout() -> Layout {
         Layout {
-            sidebar_items: 5,
+            scope_items: 4,
             grid_items: 10,
             columns: 4,
-            tabs: 4,
-            inspector_fields: 6,
+            tabs: 5,
+            inspector_fields: 5,
         }
     }
 
     #[test]
-    fn grid_moves_by_rows_and_exits_left_to_the_sidebar() {
+    fn grid_moves_by_rows_and_exits_up_to_scope_pills() {
         let l = layout();
         assert_eq!(step(Zone::Grid(1), Dir::Down, &l), Zone::Grid(5));
         assert_eq!(step(Zone::Grid(7), Dir::Down, &l), Zone::Grid(9));
         assert_eq!(step(Zone::Grid(9), Dir::Down, &l), Zone::Grid(9));
-        assert_eq!(step(Zone::Grid(4), Dir::Left, &l), Zone::Sidebar(0));
-        assert_eq!(step(Zone::Grid(9), Dir::Right, &l), Zone::Grid(9));
-        assert_eq!(step(Zone::Sidebar(3), Dir::Right, &l), Zone::Grid(0));
+        assert_eq!(step(Zone::Grid(1), Dir::Up, &l), Zone::Scope(0));
+        assert_eq!(step(Zone::Scope(2), Dir::Right, &l), Zone::Scope(3));
+        assert_eq!(step(Zone::Scope(3), Dir::Down, &l), Zone::Grid(0));
     }
 
     /// From every zone some sequence of moves reaches every other kind of zone.
@@ -117,8 +115,8 @@ mod tests {
             }
             seen
         };
-        let library: Vec<Zone> = (0..l.sidebar_items)
-            .map(Zone::Sidebar)
+        let library: Vec<Zone> = (0..l.scope_items)
+            .map(Zone::Scope)
             .chain((0..l.grid_items).map(Zone::Grid))
             .collect();
         let detail: Vec<Zone> = [Zone::Play, Zone::Inspect]

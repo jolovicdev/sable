@@ -2,11 +2,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use sable_core::records::{Achievement, MediaKind};
 use sable_core::{GameId, InstallState, SessionId, SessionState};
-use sable_ipc::{Event, GameSummary, LogLine, LogStream, SessionInfo, StatusReport};
-use sable_ui::app::{App, Message, Mode, update};
+use sable_ipc::{
+    ArtworkCandidate, CheckStatus, DoctorCheck, DoctorReport, EmulatorSummary, Event, GameSummary,
+    LogLine, LogStream, RuntimeSummary, ServiceKind, ServiceStatus, SessionInfo, StatusReport,
+};
+use sable_ui::app::{AchievementFilter, App, DetailTab, GlobalEdit, Message, Mode, update};
 use sable_ui::daemon::Link;
-use sable_ui::model::{Filter, Scope};
+use sable_ui::inspector::SandboxToggle;
+use sable_ui::model::{Filter, Scope, Section, Sort};
 
 fn game(title: &str, running: Option<SessionState>) -> GameSummary {
     GameSummary {
@@ -26,6 +31,10 @@ fn game(title: &str, running: Option<SessionState>) -> GameSummary {
         providers: vec!["local".into()],
         cover: None,
         running,
+        protondb_tier: None,
+        achievements_unlocked: 0,
+        achievements_total: 0,
+        sandbox_enabled: false,
     }
 }
 
@@ -38,6 +47,8 @@ fn detail(title: &str) -> sable_ipc::GameDetail {
         snapshots: vec![],
         media: vec![],
         sources: vec![],
+        metadata: None,
+        achievements: vec![],
     }
 }
 
@@ -134,10 +145,10 @@ fn palette_ranks_games_and_commands_and_closes_on_escape() {
     let _ = update(&mut app, Message::PaletteQuery("hollow".into()));
     let first = app.palette.results[0];
     assert_eq!(app.palette_items[first].label, "Hollow Knight");
-    let _ = update(&mut app, Message::PaletteQuery("doctor".into()));
+    let _ = update(&mut app, Message::PaletteQuery("health".into()));
     assert_eq!(
         app.palette_items[app.palette.results[0]].label,
-        "Run Sable doctor"
+        "Go to System health"
     );
     let esc = iced::keyboard::Event::KeyPressed {
         key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -170,7 +181,6 @@ fn install_prompts_reach_the_wizard_and_finish() {
     );
     assert_eq!(app.wizard.progress.as_deref(), Some("Starting"));
 
-    // A prompt for another task is ignored.
     let other = InstallPrompt {
         task_id: "install-2".into(),
         prompt_id: "p0".into(),
@@ -226,10 +236,11 @@ fn install_prompts_reach_the_wizard_and_finish() {
 }
 
 #[test]
-fn inspector_edits_and_resets_the_game_layer() {
+fn inspector_edits_sandbox_and_resets_the_game_layer() {
+    use sable_core::config::SandboxSpec;
     use sable_core::{ConfigPatch, resolve_config};
     use sable_ui::inspector::{Edit, Switch};
-    use sable_ui::panels::{InspectorMsg, Loaded};
+    use sable_ui::panels::{InspectorField, InspectorMsg, Loaded};
     let mut app = App::new(Mode::Grid);
     let runner = ConfigPatch {
         esync: Some(false),
@@ -268,9 +279,47 @@ fn inspector_edits_and_resets_the_game_layer() {
         Message::Inspector(InspectorMsg::EnvValue("1".into())),
     );
     let _ = update(&mut app, Message::Inspector(InspectorMsg::EnvAdd));
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Edit(Edit::SandboxToggle {
+            toggle: SandboxToggle::Enabled,
+            value: true,
+            base: SandboxSpec::default(),
+        })),
+    );
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Field(
+            InspectorField::SandboxHome,
+            "/tmp/sb-home".into(),
+        )),
+    );
+    let _ = update(&mut app, Message::Inspector(InspectorMsg::SandboxHomeSave));
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Field(
+            InspectorField::SandboxRo,
+            "/opt/mods".into(),
+        )),
+    );
+    let _ = update(&mut app, Message::Inspector(InspectorMsg::SandboxBindsSave));
     assert_eq!(app.inspector.patch.esync, Some(true));
     assert!(app.inspector.patch.env.contains_key("PROTON_LOG"));
+    assert!(app.inspector.patch.sandbox.as_ref().unwrap().enabled);
+    assert_eq!(
+        app.inspector.patch.sandbox.as_ref().unwrap().extra_ro_binds,
+        vec![camino::Utf8PathBuf::from("/opt/mods")]
+    );
+    assert_eq!(
+        app.inspector
+            .patch
+            .sandbox_home
+            .as_ref()
+            .map(|p| p.as_str()),
+        Some("/tmp/sb-home")
+    );
     assert!(app.inspector.env_key.is_empty());
+
     let _ = update(
         &mut app,
         Message::Inspector(InspectorMsg::Reset("esync".into())),
@@ -279,11 +328,19 @@ fn inspector_edits_and_resets_the_game_layer() {
         &mut app,
         Message::Inspector(InspectorMsg::Reset("env.PROTON_LOG".into())),
     );
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Reset("sandbox".into())),
+    );
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Reset("sandbox_home".into())),
+    );
     assert!(app.inspector.patch.is_empty());
 }
 
 #[test]
-fn deck_mode_navigates_the_grid_with_keys_and_controller() {
+fn deck_mode_navigates_the_grid_and_scopes_with_keys_and_controller() {
     use sable_ui::focus::Zone;
     use sable_ui::gamepad::Pad;
     let mut app = App::new(Mode::Deck);
@@ -306,15 +363,27 @@ fn deck_mode_navigates_the_grid_with_keys_and_controller() {
     use iced::keyboard::key::Named;
     let _ = update(&mut app, Message::Key(key(Named::ArrowRight)));
     assert_eq!(app.zone, Zone::Grid(1));
+    assert_eq!(app.focus, 1);
     let _ = update(&mut app, Message::Pad(Pad::Down));
     assert_eq!(app.zone, Zone::Grid(1 + cols));
-    let _ = update(&mut app, Message::Pad(Pad::Left));
-    let _ = update(&mut app, Message::Pad(Pad::Left));
-    assert_eq!(app.zone, Zone::Sidebar(0));
-    let _ = update(&mut app, Message::Pad(Pad::Down));
-    assert_eq!(app.zone, Zone::Sidebar(1));
+    assert_eq!(app.focus, 1 + cols);
+    let _ = update(&mut app, Message::Pad(Pad::Up));
+    assert_eq!(app.zone, Zone::Grid(1));
+    let _ = update(&mut app, Message::Pad(Pad::Up));
+    assert_eq!(app.zone, Zone::Scope(0));
     let _ = update(&mut app, Message::Pad(Pad::Right));
+    assert_eq!(app.zone, Zone::Scope(1));
+    let _ = update(&mut app, Message::Pad(Pad::Down));
     assert_eq!(app.zone, Zone::Grid(0));
+
+    // LB / RB cycle Deck scope pills.
+    let _ = update(&mut app, Message::Pad(Pad::NextTab));
+    assert_eq!(app.zone, Zone::Scope(1));
+    assert_eq!(app.filter, Filter::Scope(Scope::Installed));
+    let _ = update(&mut app, Message::Pad(Pad::PrevTab));
+    assert_eq!(app.zone, Zone::Scope(0));
+    assert_eq!(app.filter, Filter::Scope(Scope::All));
+
     // The guide button leaves deck mode; any other button returns to it.
     let _ = update(&mut app, Message::Pad(Pad::Guide));
     assert_eq!(app.mode, Mode::Grid);
@@ -338,6 +407,8 @@ fn removing_open_game_closes_detail_without_error() {
         sources: vec![],
         sessions: vec![],
         snapshots: vec![],
+        metadata: None,
+        achievements: vec![],
     };
     let _ = update(
         &mut app,
@@ -347,7 +418,6 @@ fn removing_open_game_closes_detail_without_error() {
     app.inspector.open = true;
     assert!(app.detail.is_some());
 
-    // Simulate the game being removed from CLI and a fresh Games list arriving.
     let _ = update(&mut app, Message::Games(Ok(vec![other])));
     assert!(app.detail.is_none());
     assert!(!app.inspector.open);
@@ -421,7 +491,6 @@ fn inspector_layer_stays_with_its_game() {
     assert!(app.inspector.patch.prefix_path.is_some());
 
     let _ = update(&mut app, Message::Detail(Ok(Box::new(beta))));
-    // A load for Alpha that was still in flight arrives after the switch.
     let _ = update(&mut app, loaded(alpha_id));
     let _ = update(
         &mut app,
@@ -558,4 +627,749 @@ fn the_logs_tab_shows_the_latest_game_session() {
     shown.sessions = vec![tool, played.clone()];
     let _ = update(&mut app, Message::Detail(Ok(Box::new(shown))));
     assert_eq!(app.log_session().map(|s| s.id), Some(played.id));
+}
+
+#[test]
+fn sections_search_sort_and_continue_playing_update_cleanly() {
+    let mut app = App::new(Mode::Grid);
+    let mut a = game("Elden Ring", None);
+    a.playtime_seconds = 10_000;
+    a.last_played_at = Some(500);
+    let mut b = game("Balatro", None);
+    b.playtime_seconds = 36_000;
+    b.last_played_at = Some(1_000);
+    let mut c = game("Uninstalled Game", None);
+    c.install_state = InstallState::Uninstalled;
+    c.last_played_at = Some(2_000);
+
+    let _ = update(&mut app, Message::Games(Ok(vec![a, b, c])));
+    assert_eq!(app.continue_playing.len(), 2);
+    assert_eq!(app.games[app.continue_playing[0]].title, "Balatro");
+
+    let _ = update(&mut app, Message::Sort(Sort::Playtime));
+    assert_eq!(app.games[app.visible[0]].title, "Balatro");
+    let _ = update(&mut app, Message::Sort(Sort::Name));
+    assert_eq!(app.games[app.visible[0]].title, "Balatro");
+
+    let _ = update(&mut app, Message::Query("elden".into()));
+    assert_eq!(app.visible.len(), 1);
+    assert_eq!(app.games[app.visible[0]].title, "Elden Ring");
+    let _ = update(&mut app, Message::ClearQuery);
+    assert_eq!(app.visible.len(), 3);
+
+    let _ = update(&mut app, Message::Section(Section::Stores));
+    assert_eq!(app.section, Section::Stores);
+    assert!(app.detail.is_none());
+}
+
+#[test]
+fn artwork_picker_filters_stale_results_and_closes_on_apply() {
+    use sable_ui::panels::ArtworkMsg;
+    let mut app = App::new(Mode::Grid);
+    let shown = detail("Cyberpunk 2077");
+    let gid = shown.game.id;
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(shown))));
+    let _ = update(&mut app, Message::Artwork(ArtworkMsg::Open));
+    assert!(app.artwork.open);
+    assert_eq!(app.artwork.query, "Cyberpunk 2077");
+    assert_eq!(app.artwork.kind, MediaKind::Cover);
+
+    let cand = ArtworkCandidate {
+        url: "https://example.invalid/cover.png".into(),
+        thumb_url: "https://example.invalid/thumb.png".into(),
+        thumb_path: None,
+        source: "steamgriddb".into(),
+        title: "Cyberpunk 2077".into(),
+        width: Some(600),
+        height: Some(900),
+    };
+    let seq = app.artwork.search_seq;
+    // Result for a different kind is ignored.
+    let _ = update(
+        &mut app,
+        Message::Artwork(ArtworkMsg::Results(
+            gid,
+            MediaKind::HeroBanner,
+            seq,
+            Ok(vec![cand.clone()]),
+        )),
+    );
+    assert!(app.artwork.candidates.is_empty());
+
+    // Matching result populates candidates.
+    let _ = update(
+        &mut app,
+        Message::Artwork(ArtworkMsg::Results(
+            gid,
+            MediaKind::Cover,
+            seq,
+            Ok(vec![cand]),
+        )),
+    );
+    assert_eq!(app.artwork.candidates.len(), 1);
+
+    let slug = app.artwork.game_slug.clone();
+    let _ = update(
+        &mut app,
+        Message::Artwork(ArtworkMsg::Applied(gid, slug, Ok(()))),
+    );
+    assert!(!app.artwork.open);
+}
+
+#[test]
+fn achievements_tab_and_management_data_update_state() {
+    let mut app = App::new(Mode::Grid);
+    let mut shown = detail("Hades II");
+    shown.achievements = vec![
+        Achievement {
+            game_id: shown.game.id,
+            provider: "steam".into(),
+            external_id: "a1".into(),
+            name: "First Boon".into(),
+            description: Some("Receive an Olympian boon".into()),
+            icon_url: None,
+            unlocked: true,
+            unlocked_at: Some(1_700_000_000),
+            rarity_percent: Some(82.5),
+            hidden: false,
+        },
+        Achievement {
+            game_id: shown.game.id,
+            provider: "steam".into(),
+            external_id: "a2".into(),
+            name: "Secret Ending".into(),
+            description: None,
+            icon_url: None,
+            unlocked: false,
+            unlocked_at: None,
+            rarity_percent: Some(4.2),
+            hidden: true,
+        },
+    ];
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(shown))));
+    let _ = update(&mut app, Message::Tab(DetailTab::Achievements));
+    assert_eq!(app.tab, DetailTab::Achievements);
+    let _ = update(
+        &mut app,
+        Message::AchievementFilter(AchievementFilter::Unlocked),
+    );
+    assert_eq!(app.achievement_filter, AchievementFilter::Unlocked);
+
+    let _ = update(
+        &mut app,
+        Message::ServicesLoaded(Ok(vec![ServiceStatus {
+            id: "gog".into(),
+            name: "GOG".into(),
+            kind: ServiceKind::Store,
+            connected: false,
+            detail: None,
+            login_url: Some("https://auth.gog.com/example".into()),
+            hint: "Paste the code from the redirect URL".into(),
+        }])),
+    );
+    assert_eq!(app.services.len(), 1);
+    let _ = update(&mut app, Message::ServiceLoginOpen("gog".into()));
+    let _ = update(&mut app, Message::ServiceLoginInput("abc123".into()));
+    assert_eq!(app.service_auth_open.as_deref(), Some("gog"));
+    assert_eq!(app.service_auth_input, "abc123");
+    let _ = update(&mut app, Message::ServiceLoginCancel);
+    assert!(app.service_auth_open.is_none());
+
+    let _ = update(
+        &mut app,
+        Message::RuntimesLoaded(Ok((
+            vec![RuntimeSummary {
+                id: "ge-proton:GE-Proton10-1".into(),
+                kind: "ge-proton".into(),
+                name: "GE-Proton10-1".into(),
+                path: "/opt/ge-proton".into(),
+                managed: true,
+            }],
+            vec![EmulatorSummary {
+                id: "dolphin".into(),
+                display_name: "Dolphin".into(),
+                platforms: vec!["gc_wii".into()],
+                rom_extensions: vec!["iso".into()],
+                installed: Some("/usr/bin/dolphin-emu".into()),
+                options: vec![],
+            }],
+        ))),
+    );
+    assert_eq!(app.runtimes.len(), 1);
+    assert_eq!(app.emulators.len(), 1);
+
+    let _ = update(
+        &mut app,
+        Message::DoctorLoaded(Ok(DoctorReport {
+            checks: vec![DoctorCheck {
+                id: "bwrap".into(),
+                title: "Bubblewrap sandbox".into(),
+                status: CheckStatus::Pass,
+                detail: "bwrap 0.11.0 available".into(),
+                hint: None,
+            }],
+        })),
+    );
+    assert_eq!(app.doctor.as_ref().unwrap().checks.len(), 1);
+
+    let _ = update(
+        &mut app,
+        Message::GlobalLoaded(Ok(Box::new((None, vec![])))),
+    );
+    assert!(app.global_settings.loaded);
+    let _ = update(
+        &mut app,
+        Message::GlobalEdit(GlobalEdit::SandboxToggle(SandboxToggle::Enabled, true)),
+    );
+    assert!(app.global_settings.patch.sandbox.as_ref().unwrap().enabled);
+}
+
+fn dummy_client() -> (
+    std::sync::Arc<sable_ipc::client::Client>,
+    tokio::runtime::Runtime,
+    std::path::PathBuf,
+) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let sock = std::env::temp_dir().join(format!(
+        "sable-ui-test-{}-{}.sock",
+        std::process::id(),
+        GameId::new()
+    ));
+    let _ = std::fs::remove_file(&sock);
+    let utf8 = camino::Utf8PathBuf::from_path_buf(sock.clone()).unwrap();
+    let client = rt.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let _accept = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        sable_ipc::client::Client::connect(&utf8).await.unwrap()
+    });
+    (std::sync::Arc::new(client), rt, sock)
+}
+
+#[test]
+fn service_sync_and_store_install_handle_responses_and_notices() {
+    use sable_ipc::ImportSummary;
+    let mut app = App::new(Mode::Grid);
+    let (client, _rt, sock) = dummy_client();
+    app.client = Some(client);
+
+    let t = update(&mut app, Message::StoreInstall("witcher-3".into()));
+    assert!(t.units() > 0);
+    let _ = update(&mut app, Message::Done(Ok("Store install started".into())));
+    assert_eq!(app.notice, Some(("Store install started".into(), false)));
+
+    let t = update(&mut app, Message::ServiceSync("gog".into()));
+    assert!(t.units() > 0);
+    let t = update(
+        &mut app,
+        Message::ServiceSynced(Ok(ImportSummary {
+            added: vec!["a".into(), "b".into()],
+            updated: 3,
+            unchanged: 0,
+            warnings: vec![],
+        })),
+    );
+    assert!(t.units() > 0);
+    assert_eq!(
+        app.notice,
+        Some(("Synced: 2 added, 3 updated".into(), false))
+    );
+
+    let _ = update(
+        &mut app,
+        Message::ServiceSynced(Err("store offline".into())),
+    );
+    assert_eq!(app.notice, Some(("store offline".into(), true)));
+    let _ = std::fs::remove_file(sock);
+}
+
+#[test]
+fn wizard_import_clears_progress_closes_on_success_and_reports_errors() {
+    use sable_ipc::{ImportSource, ImportSummary};
+    use sable_ui::panels::{WizardKind, WizardMsg};
+    let mut app = App::new(Mode::Grid);
+    let (client, _rt, sock) = dummy_client();
+    app.client = Some(client);
+
+    let _ = update(&mut app, Message::Wizard(WizardMsg::Open));
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Choose(WizardKind::Import)),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Import(ImportSource::Steam)),
+    );
+    assert_eq!(app.wizard.progress.as_deref(), Some("Importing"));
+
+    let _ = update(&mut app, Message::Imported(Err("steam not found".into())));
+    assert!(app.wizard.progress.is_none());
+    assert!(app.wizard.open);
+    assert_eq!(app.wizard.error.as_deref(), Some("steam not found"));
+
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Import(ImportSource::Lutris)),
+    );
+    assert_eq!(app.wizard.progress.as_deref(), Some("Importing"));
+    assert!(app.wizard.error.is_none());
+
+    let _ = update(
+        &mut app,
+        Message::Imported(Ok(ImportSummary {
+            added: vec!["hades".into()],
+            updated: 1,
+            unchanged: 0,
+            warnings: vec![],
+        })),
+    );
+    assert!(app.wizard.progress.is_none());
+    assert!(!app.wizard.open);
+    assert!(app.wizard.error.is_none());
+    assert_eq!(
+        app.notice,
+        Some(("Imported: 1 added, 1 updated".into(), false))
+    );
+    let _ = std::fs::remove_file(sock);
+}
+
+#[test]
+fn wine_tool_sessions_do_not_mutate_game_running_state() {
+    use sable_core::records::SessionKind;
+    let mut app = App::new(Mode::Grid);
+    let g = game("Witcher", None);
+    let _ = update(&mut app, Message::Games(Ok(vec![g.clone()])));
+
+    let mut tool = session(&g, 1_000);
+    tool.kind = SessionKind::Tool("winecfg".into());
+    let _ = update(
+        &mut app,
+        Message::Link(Link::Event(Box::new(Event::Session(tool.clone())))),
+    );
+    assert!(app.games[0].running.is_none());
+    assert!(app.running_session(g.id).is_none());
+    assert!(app.sessions.contains_key(&tool.id));
+
+    let play = session(&g, 1_050);
+    let _ = update(
+        &mut app,
+        Message::Link(Link::Event(Box::new(Event::Session(play.clone())))),
+    );
+    assert_eq!(app.games[0].running, Some(SessionState::Running));
+
+    tool.state = SessionState::Exited;
+    let _ = update(
+        &mut app,
+        Message::Link(Link::Event(Box::new(Event::Session(tool)))),
+    );
+    assert_eq!(app.games[0].running, Some(SessionState::Running));
+}
+
+#[test]
+fn filter_closes_open_inspector_and_artwork_and_resets_scroll() {
+    use sable_ui::panels::{ArtworkMsg, InspectorMsg};
+    let mut app = App::new(Mode::Grid);
+    let shown = detail("Hollow Knight");
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(shown))));
+    let _ = update(&mut app, Message::Inspector(InspectorMsg::Open));
+    let _ = update(&mut app, Message::Artwork(ArtworkMsg::Open));
+    app.grid_offset = 420.0;
+    assert!(app.inspector.open);
+    assert!(app.artwork.open);
+
+    let _ = update(&mut app, Message::Filter(Filter::Scope(Scope::Installed)));
+    assert!(app.detail.is_none());
+    assert!(!app.inspector.open);
+    assert!(!app.artwork.open);
+    assert_eq!(app.grid_offset, 0.0);
+
+    app.grid_offset = 300.0;
+    let _ = update(&mut app, Message::Sort(Sort::Name));
+    assert_eq!(app.grid_offset, 0.0);
+}
+
+#[test]
+fn global_settings_ignores_config_mutations_until_loaded() {
+    let mut app = App::new(Mode::Grid);
+    assert!(!app.global_settings.loaded);
+
+    let _ = update(
+        &mut app,
+        Message::GlobalEdit(GlobalEdit::Runtime(Some("ge-proton:10".into()))),
+    );
+    let _ = update(&mut app, Message::GlobalEdit(GlobalEdit::GameMode(true)));
+    let _ = update(&mut app, Message::GlobalEdit(GlobalEdit::MangoHud(true)));
+    let _ = update(
+        &mut app,
+        Message::GlobalEdit(GlobalEdit::InhibitSleep(false)),
+    );
+    let _ = update(
+        &mut app,
+        Message::GlobalEdit(GlobalEdit::SandboxToggle(SandboxToggle::Enabled, true)),
+    );
+    let _ = update(
+        &mut app,
+        Message::GlobalEdit(GlobalEdit::SandboxHomeField("/tmp/ignored".into())),
+    );
+    let _ = update(&mut app, Message::GlobalEdit(GlobalEdit::SandboxHomeSave));
+    assert!(app.global_settings.patch.is_empty());
+    assert!(app.global_settings.sandbox_home.is_empty());
+
+    let _ = update(
+        &mut app,
+        Message::GlobalLoaded(Ok(Box::new((None, vec![])))),
+    );
+    assert!(app.global_settings.loaded);
+    let _ = update(&mut app, Message::GlobalEdit(GlobalEdit::GameMode(true)));
+    assert_eq!(app.global_settings.patch.gamemode, Some(true));
+}
+
+#[test]
+fn reset_sandbox_syncs_bind_fields_after_saved_resolved_arrives() {
+    use sable_core::config::SandboxSpec;
+    use sable_core::{ConfigPatch, resolve_config};
+    use sable_ui::panels::{InspectorMsg, Loaded};
+
+    let mut app = App::new(Mode::Grid);
+    let global = ConfigPatch {
+        sandbox: Some(SandboxSpec {
+            enabled: false,
+            extra_ro_binds: vec!["/global/ro".into()],
+            extra_rw_binds: vec!["/global/rw".into()],
+            ..SandboxSpec::default()
+        }),
+        ..ConfigPatch::default()
+    };
+    let game_patch = ConfigPatch {
+        sandbox: Some(SandboxSpec {
+            enabled: true,
+            extra_ro_binds: vec!["/game/ro".into()],
+            extra_rw_binds: vec!["/game/rw".into()],
+            ..SandboxSpec::default()
+        }),
+        sandbox_home: Some("/game/sb".into()),
+        ..ConfigPatch::default()
+    };
+    let resolved_with_game = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        Some(&global),
+        None,
+        Some(&game_patch),
+        None,
+    );
+    let resolved_inherited = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        Some(&global),
+        None,
+        None,
+        None,
+    );
+
+    let shown = detail("Shown");
+    let gid = shown.game.id;
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(shown))));
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Loaded(Ok(Box::new(Loaded {
+            game: gid,
+            patch: Some(game_patch),
+            resolved: Box::new(resolved_with_game),
+            runtimes: vec![],
+            gpus: vec![],
+        })))),
+    );
+    assert_eq!(app.inspector.sandbox_ro, "/game/ro");
+    assert_eq!(app.inspector.sandbox_rw, "/game/rw");
+    assert_eq!(app.inspector.sandbox_home, "/game/sb");
+
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Reset("sandbox".into())),
+    );
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Reset("sandbox_home".into())),
+    );
+    assert!(app.inspector.patch.is_empty());
+    assert_eq!(app.inspector.sandbox_ro, "/game/ro");
+
+    let seq = app.inspector.save_seq;
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Saved(
+            gid,
+            seq,
+            Ok(Box::new(resolved_inherited)),
+        )),
+    );
+    assert_eq!(app.inspector.sandbox_ro, "/global/ro");
+    assert_eq!(app.inspector.sandbox_rw, "/global/rw");
+    assert_eq!(app.inspector.sandbox_home, "");
+}
+
+#[test]
+fn deck_mode_triggers_store_install_for_uninstalled_store_games_and_guards_modals() {
+    use iced::keyboard::key::Named;
+    use sable_core::records::GameSource;
+    use sable_core::{ConfigPatch, resolve_config};
+    use sable_ui::focus::Zone;
+    use sable_ui::gamepad::Pad;
+    use sable_ui::inspector::Tab;
+    use sable_ui::panels::{InspectorMsg, Loaded, WizardMsg};
+
+    let mut app = App::new(Mode::Deck);
+    let (client, _rt, sock) = dummy_client();
+    app.client = Some(client);
+
+    let mut store_uninstalled = game("Store Uninstalled", None);
+    store_uninstalled.install_state = InstallState::Uninstalled;
+    store_uninstalled.providers = vec!["gog".into()];
+
+    let mut local_uninstalled = game("Local Uninstalled", None);
+    local_uninstalled.install_state = InstallState::Uninstalled;
+    local_uninstalled.providers = vec![];
+
+    let _ = update(
+        &mut app,
+        Message::Games(Ok(vec![store_uninstalled.clone(), local_uninstalled])),
+    );
+
+    // Inspect on uninstalled store game dispatches StoreInstall task.
+    app.focus = app
+        .visible
+        .iter()
+        .position(|&i| app.games[i].id == store_uninstalled.id)
+        .unwrap();
+    let task = update(&mut app, Message::Pad(Pad::Inspect));
+    assert!(task.units() > 0);
+
+    // Inspect on uninstalled game without store providers does nothing.
+    app.focus = app
+        .visible
+        .iter()
+        .position(|&i| app.games[i].id != store_uninstalled.id)
+        .unwrap();
+    let task = update(&mut app, Message::Pad(Pad::Inspect));
+    assert_eq!(task.units(), 0);
+
+    // Detail Zone::Play triggers StoreInstall for uninstalled store game.
+    let mut d = detail("Store Uninstalled");
+    d.game.id = store_uninstalled.id;
+    d.game.slug = store_uninstalled.slug.clone();
+    d.game.install_state = InstallState::Uninstalled;
+    d.sources.push(GameSource {
+        id: sable_core::SourceId::new(),
+        game_id: d.game.id,
+        provider: "gog".into(),
+        external_id: "123".into(),
+        metadata: Default::default(),
+    });
+    let gid = d.game.id;
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(d))));
+    app.zone = Zone::Play;
+    let enter = iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(Named::Enter),
+        modified_key: iced::keyboard::Key::Named(Named::Enter),
+        physical_key: iced::keyboard::key::Physical::Unidentified(
+            iced::keyboard::key::NativeCode::Unidentified,
+        ),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    };
+    let task = update(&mut app, Message::Key(enter));
+    assert!(task.units() > 0);
+
+    // Open wizard modal: Deck pad/key navigation must not leak behind it, Back closes it.
+    let _ = update(&mut app, Message::Wizard(WizardMsg::Open));
+    assert!(app.wizard.open);
+    let _ = update(&mut app, Message::Pad(Pad::Right));
+    assert_eq!(app.zone, Zone::Play);
+    let _ = update(&mut app, Message::Pad(Pad::Back));
+    assert!(!app.wizard.open);
+    assert!(app.detail.is_some());
+
+    // Sandbox tab switches are reachable and toggleable in Deck mode.
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::OpenTab(Tab::Sandbox)),
+    );
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Loaded(Ok(Box::new(Loaded {
+            game: gid,
+            patch: None,
+            resolved: Box::new(resolve_config(
+                &ConfigPatch::builtin_defaults(),
+                None,
+                None,
+                None,
+                None,
+            )),
+            runtimes: vec![],
+            gpus: vec![],
+        })))),
+    );
+    app.zone = Zone::Inspector(0);
+    let _ = update(&mut app, Message::Pad(Pad::Confirm));
+    assert!(app.inspector.patch.sandbox.as_ref().unwrap().enabled);
+
+    let _ = std::fs::remove_file(sock);
+}
+
+#[test]
+fn ui_bugfix_regressions() {
+    use sable_core::records::GameSource;
+    use sable_core::{ConfigPatch, resolve_config};
+    use sable_ui::focus::Zone;
+    use sable_ui::gamepad::{Family, Pad};
+    use sable_ui::panels::{ArtworkMsg, InspectorField, InspectorMsg, Loaded};
+
+    let mut app = App::new(Mode::Deck);
+    let (client, _rt, sock) = dummy_client();
+    app.client = Some(client);
+
+    let mut steam_uninstalled = game("Steam Only", None);
+    steam_uninstalled.install_state = InstallState::Uninstalled;
+    steam_uninstalled.providers = vec!["steam".into()];
+    let mut ra_only = game("Retro Local", None);
+    ra_only.install_state = InstallState::Uninstalled;
+    ra_only.providers = vec!["retroachievements".into()];
+    let mut gog_uninstalled = game("GOG Game", None);
+    gog_uninstalled.install_state = InstallState::Uninstalled;
+    gog_uninstalled.providers = vec!["gog".into()];
+
+    let _ = update(
+        &mut app,
+        Message::Games(Ok(vec![
+            steam_uninstalled.clone(),
+            ra_only.clone(),
+            gog_uninstalled.clone(),
+        ])),
+    );
+
+    // Unfocused window ignores gamepad buttons except Pad::Connected.
+    let _ = update(&mut app, Message::WindowFocused(false));
+    let _ = update(&mut app, Message::Pad(Pad::Connected(Family::PlayStation)));
+    assert_eq!(app.pad, Some(Family::PlayStation));
+    let before_zone = app.zone;
+    let _ = update(&mut app, Message::Pad(Pad::Right));
+    assert_eq!(app.zone, before_zone);
+    let _ = update(&mut app, Message::WindowFocused(true));
+
+    // ResetFilters clears both filter and search query.
+    let _ = update(&mut app, Message::Filter(Filter::Scope(Scope::Favorites)));
+    let _ = update(&mut app, Message::Query("nonexistent".into()));
+    assert!(app.visible.is_empty());
+    let _ = update(&mut app, Message::ResetFilters);
+    assert_eq!(app.filter, Filter::Scope(Scope::All));
+    assert!(app.query.is_empty());
+    assert_eq!(app.visible.len(), 3);
+
+    // StoreInstall via gamepad Inspect is restricted to supported stores (gog/itch/epic/amazon).
+    app.focus = app
+        .visible
+        .iter()
+        .position(|&i| app.games[i].id == steam_uninstalled.id)
+        .unwrap();
+    assert_eq!(update(&mut app, Message::Pad(Pad::Inspect)).units(), 0);
+    app.focus = app
+        .visible
+        .iter()
+        .position(|&i| app.games[i].id == ra_only.id)
+        .unwrap();
+    assert_eq!(update(&mut app, Message::Pad(Pad::Inspect)).units(), 0);
+    app.focus = app
+        .visible
+        .iter()
+        .position(|&i| app.games[i].id == gog_uninstalled.id)
+        .unwrap();
+    assert!(update(&mut app, Message::Pad(Pad::Inspect)).units() > 0);
+
+    // Opening detail, closing inspector resets Zone::Inspector, and dirty text fields survive Saved.
+    let mut d = detail("Steam Only");
+    d.game.id = steam_uninstalled.id;
+    d.game.slug = steam_uninstalled.slug.clone();
+    d.sources.push(GameSource {
+        id: sable_core::SourceId::new(),
+        game_id: d.game.id,
+        provider: "steam".into(),
+        external_id: "570".into(),
+        metadata: Default::default(),
+    });
+    let gid = d.game.id;
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(d))));
+    let resolved = resolve_config(&ConfigPatch::builtin_defaults(), None, None, None, None);
+    let _ = update(&mut app, Message::Inspector(InspectorMsg::Open));
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Loaded(Ok(Box::new(Loaded {
+            game: gid,
+            patch: None,
+            resolved: Box::new(resolved.clone()),
+            runtimes: vec![],
+            gpus: vec![],
+        })))),
+    );
+    app.zone = Zone::Inspector(0);
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Field(
+            InspectorField::Prefix,
+            "/unsaved/prefix".into(),
+        )),
+    );
+    let seq = app.inspector.save_seq;
+    let _ = update(
+        &mut app,
+        Message::Inspector(InspectorMsg::Saved(gid, seq, Ok(Box::new(resolved)))),
+    );
+    assert_eq!(app.inspector.prefix, "/unsaved/prefix");
+
+    let _ = update(&mut app, Message::Inspector(InspectorMsg::Close));
+    assert!(!app.inspector.open);
+    assert_eq!(app.zone, Zone::Inspect);
+
+    // SyncAchievementsDone / RefreshMetadataDone do not hijack navigation after leaving detail.
+    let _ = update(&mut app, Message::Back);
+    assert!(app.detail.is_none());
+    let t1 = update(
+        &mut app,
+        Message::SyncAchievementsDone(Some("steam-only".into()), Ok(())),
+    );
+    assert_eq!(t1.units(), 0);
+    assert!(app.detail.is_none());
+    let t2 = update(
+        &mut app,
+        Message::RefreshMetadataDone(Some("steam-only".into()), Ok(())),
+    );
+    assert_eq!(t2.units(), 0);
+    assert!(app.detail.is_none());
+
+    // Custom artwork query updates query and dispatches search.
+    let mut d2 = detail("Steam Only");
+    d2.sources.push(GameSource {
+        id: sable_core::SourceId::new(),
+        game_id: d2.game.id,
+        provider: "steam".into(),
+        external_id: "570".into(),
+        metadata: Default::default(),
+    });
+    let _ = update(&mut app, Message::Detail(Ok(Box::new(d2))));
+    let _ = update(&mut app, Message::Artwork(ArtworkMsg::Open));
+    assert_eq!(app.artwork.steam_appid.as_deref(), Some("570"));
+    let _ = update(
+        &mut app,
+        Message::Artwork(ArtworkMsg::Query("Different Game".into())),
+    );
+    let search_task = update(&mut app, Message::Artwork(ArtworkMsg::Search));
+    assert!(search_task.units() > 0);
+
+    let _ = std::fs::remove_file(sock);
 }
