@@ -199,17 +199,23 @@ impl<'a> Fetcher<'a> {
         Ok(doc.items)
     }
 
-    /// Resolves a Steam appid from a game title using normalized alphanumeric comparison.
-    pub async fn resolve_steam_appid(&self, title: &str) -> Option<String> {
+    /// Resolves a Steam appid from a game title using normalized alphanumeric comparison,
+    /// propagating network/HTTP errors from the Steam Store API.
+    pub async fn try_resolve_steam_appid(&self, title: &str) -> Result<Option<String>, SableError> {
         let target = normalize_alnum(title);
         if target.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let items = self.search_steam_store(title).await.ok()?;
-        items
+        let items = self.search_steam_store(title).await?;
+        Ok(items
             .into_iter()
             .find(|item| normalize_alnum(&item.name) == target)
-            .map(|item| item.appid.to_string())
+            .map(|item| item.appid.to_string()))
+    }
+
+    /// Resolves a Steam appid from a game title using normalized alphanumeric comparison.
+    pub async fn resolve_steam_appid(&self, title: &str) -> Option<String> {
+        self.try_resolve_steam_appid(title).await.ok().flatten()
     }
 
     async fn sgdb(&self, path: &str) -> Result<Value, SableError> {

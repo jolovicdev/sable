@@ -63,6 +63,10 @@ pub async fn sync(daemon: &Daemon, game_ref: Option<&str>) -> Result<(), SableEr
     let gog_creds = stores::gog_credentials(daemon).await.ok().flatten();
     let mut ra_console_cache: HashMap<u32, Vec<(String, String)>> = HashMap::new();
 
+    let single_game = game_ref.is_some();
+    let mut dirty_since_emit = false;
+    let mut last_emit = std::time::Instant::now();
+
     for game in target_games {
         let id = game.id;
         let Some((srcs, meta)) = daemon
@@ -286,8 +290,21 @@ pub async fn sync(daemon: &Daemon, game_ref: Option<&str>) -> Result<(), SableEr
         }
 
         if changed {
-            daemon.emit(Event::LibraryChanged { game: Some(id) });
+            if single_game {
+                daemon.emit(Event::LibraryChanged { game: Some(id) });
+            } else {
+                dirty_since_emit = true;
+                if last_emit.elapsed() >= std::time::Duration::from_secs(1) {
+                    daemon.emit(Event::LibraryChanged { game: None });
+                    dirty_since_emit = false;
+                    last_emit = std::time::Instant::now();
+                }
+            }
         }
+    }
+
+    if dirty_since_emit {
+        daemon.emit(Event::LibraryChanged { game: None });
     }
 
     Ok(())

@@ -8,7 +8,9 @@ mod common;
 use camino::Utf8PathBuf;
 use common::Env;
 use sable_core::records::MediaKind;
-use sable_ipc::{AddLocalGame, MediaInput};
+use sable_ipc::{AddLocalGame, MediaInput, Request};
+use wiremock::matchers::{path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Minimal valid 1x1 RGB PNGs with two distinct colors so processed hashes differ.
 fn png_red() -> Vec<u8> {
@@ -164,4 +166,184 @@ async fn failed_artwork_db_commit_preserves_existing_cover_and_cleans_orphan() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(files, vec![original_cover.file_name().unwrap().to_string()]);
+}
+
+#[tokio::test]
+async fn steam_account_switch_clears_previous_account_achievement_unlocks() {
+    let server = MockServer::start().await;
+    Mock::given(path("/ISteamUserStats/GetPlayerAchievements/v1/"))
+        .and(query_param("steamid", "76561198000000001"))
+        .and(query_param("appid", "420"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "playerstats": {
+                "success": true,
+                "achievements": [{"apiname": "ACH_1", "achieved": 1, "unlocktime": 1_700_000_500}]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/ISteamUserStats/GetPlayerAchievements/v1/"))
+        .and(query_param("steamid", "76561198000000002"))
+        .and(query_param("appid", "420"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "playerstats": {
+                "success": true,
+                "achievements": [{"apiname": "ACH_1", "achieved": 0, "unlocktime": 0}]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/ISteamUserStats/GetSchemaForGame/v2/"))
+        .and(query_param("appid", "420"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "game": {
+                "availableGameStats": {
+                    "achievements": [{
+                        "name": "ACH_1",
+                        "displayName": "First Steps",
+                        "description": "Complete tutorial"
+                    }]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path(
+        "/ISteamUserStats/GetGlobalAchievementPercentagesForApp/v2/",
+    ))
+    .and(query_param("gameid", "420"))
+    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "achievementpercentages": {
+            "achievements": [{"name": "ACH_1", "percent": 50.0}]
+        }
+    })))
+    .mount(&server)
+    .await;
+
+    let mut env = Env::new();
+    env.extra_env = vec![
+        ("SABLE_SECRET_STORE".into(), "memory".into()),
+        ("SABLE_STEAM_WEB_API".into(), server.uri()),
+    ];
+    env.start_daemon();
+    let client = env.client().await;
+    let root = Utf8PathBuf::from_path_buf(env.root.clone()).unwrap();
+    let exe = root.join("portal.sh");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+
+    let added = client
+        .add_local_game(AddLocalGame {
+            title: "Portal 2".into(),
+            executable: exe,
+            runner: "linux-native".into(),
+            platform: None,
+            args: vec![],
+            working_dir: None,
+            install_dir: None,
+        })
+        .await
+        .unwrap();
+    let gid = added.game.id;
+    let slug = added.game.slug;
+    let db = sable_db::Db::open(
+        Utf8PathBuf::from_path_buf(env.root.join("data/sable/library.db")).unwrap(),
+    )
+    .unwrap();
+    db.write(move |tx| {
+        sable_db::repo::sources::upsert(
+            tx,
+            &sable_core::records::GameSource {
+                id: sable_core::SourceId::new(),
+                game_id: gid,
+                provider: "steam".into(),
+                external_id: "420".into(),
+                metadata: serde_json::json!({}),
+            },
+        )
+    })
+    .await
+    .unwrap();
+
+    // Account A has ACH_1 unlocked.
+    client
+        .ack(Request::StoreLogin {
+            store: "steam-web".into(),
+            code: "76561198000000001:key-a".into(),
+        })
+        .await
+        .unwrap();
+    client.sync_achievements(Some(slug.clone())).await.unwrap();
+    let detail_a = client.get_game(slug.clone()).await.unwrap();
+    assert_eq!(detail_a.achievements.len(), 1);
+    assert!(detail_a.achievements[0].unlocked);
+    assert_eq!(detail_a.achievements[0].unlocked_at, Some(1_700_000_500));
+
+    // Switch to Account B: stale achievements from A are cleared immediately,
+    // and syncing B records ACH_1 as locked with no timestamp.
+    client
+        .ack(Request::StoreLogin {
+            store: "steam-web".into(),
+            code: "76561198000000002:key-b".into(),
+        })
+        .await
+        .unwrap();
+    let after_switch = client.get_game(slug.clone()).await.unwrap();
+    assert!(
+        after_switch.achievements.is_empty(),
+        "switching accounts must clear previous account's achievements"
+    );
+
+    client.sync_achievements(Some(slug.clone())).await.unwrap();
+    let detail_b = client.get_game(slug).await.unwrap();
+    assert_eq!(detail_b.achievements.len(), 1);
+    assert!(!detail_b.achievements[0].unlocked);
+    assert_eq!(detail_b.achievements[0].unlocked_at, None);
+}
+
+#[tokio::test]
+async fn metadata_refresh_returns_error_when_provider_unreachable() {
+    // Bind and immediately drop a TCP listener to obtain an unused localhost port.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let dead_url = format!("http://127.0.0.1:{port}");
+
+    let mut env = Env::new();
+    env.extra_env = vec![
+        ("SABLE_STEAM_STORE_API".into(), dead_url.clone()),
+        ("SABLE_PROTONDB_API".into(), dead_url.clone()),
+        ("SABLE_GOG_API".into(), dead_url),
+    ];
+    env.start_daemon();
+    let client = env.client().await;
+    let root = Utf8PathBuf::from_path_buf(env.root.clone()).unwrap();
+    let exe = root.join("fixture.sh");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+
+    let added = client
+        .add_local_game(AddLocalGame {
+            title: "Fixture".into(),
+            executable: exe,
+            runner: "linux-native".into(),
+            platform: None,
+            args: vec![],
+            working_dir: None,
+            install_dir: None,
+        })
+        .await
+        .unwrap();
+    let slug = added.game.slug;
+
+    let single = client.refresh_metadata(Some(slug.clone())).await;
+    assert!(
+        single.is_err(),
+        "explicit single-game refresh must fail when provider is unreachable"
+    );
+    let all = client.refresh_metadata(None).await;
+    assert!(
+        all.is_err(),
+        "explicit library-wide refresh must fail when provider is unreachable and nothing updated"
+    );
+    let detail = client.get_game(slug).await.unwrap();
+    assert!(detail.metadata.is_none());
 }
