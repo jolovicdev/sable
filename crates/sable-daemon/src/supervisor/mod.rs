@@ -242,6 +242,12 @@ async fn begin(
             .paths
             .session_log(&format!("{}-{name}", game.slug), id),
     };
+    let effective_home = Some(
+        prepared
+            .effective_home
+            .clone()
+            .unwrap_or_else(|| daemon.paths.home.clone()),
+    );
     let session = Session {
         id,
         game_id: game.id,
@@ -257,13 +263,8 @@ async fn begin(
         exit_code: None,
         failure_reason: None,
         log_path,
+        effective_home: effective_home.clone(),
     };
-    let effective_home = Some(
-        prepared
-            .effective_home
-            .clone()
-            .unwrap_or_else(|| daemon.paths.home.clone()),
-    );
     let live = LiveSession::new(
         &session,
         game.clone(),
@@ -349,49 +350,15 @@ async fn take_snapshot(
             &daemon.runners.emulators,
             &daemon.paths.home,
         );
-        let sandbox_mode = match &config.sandbox.value {
-            Some(sb) => sable_runners::sandbox::check_compatibility(
-                &live.game.runner_kind,
-                program,
-                sb,
-                config.sandbox.source,
-            )
-            .unwrap_or(sable_runners::sandbox::SandboxMode::Disabled),
-            None => sable_runners::sandbox::SandboxMode::Disabled,
-        };
-        match sandbox_mode {
-            sable_runners::sandbox::SandboxMode::Bwrap
-                if config
-                    .sandbox
-                    .value
-                    .as_ref()
-                    .is_some_and(|s| s.isolate_home) =>
-            {
-                sable_runners::launch::resolve_sandbox_home(
-                    config,
-                    &daemon.paths.data,
-                    &live.game.slug,
-                )
-            }
-            sable_runners::sandbox::SandboxMode::Bwrap => daemon.paths.home.clone(),
-            sable_runners::sandbox::SandboxMode::HomeOnly => {
-                sable_runners::launch::resolve_sandbox_home(
-                    config,
-                    &daemon.paths.data,
-                    &live.game.slug,
-                )
-            }
-            sable_runners::sandbox::SandboxMode::Disabled
-            | sable_runners::sandbox::SandboxMode::Bypass => {
-                if config.sandbox_home.source >= sable_core::config::ConfigSource::Game
-                    && let Some(home) = &config.sandbox_home.value
-                {
-                    home.clone()
-                } else {
-                    daemon.paths.home.clone()
-                }
-            }
-        }
+        sable_runners::launch::resolve_effective_home(
+            &live.game,
+            program,
+            config,
+            &daemon.paths.data,
+        )
+        .ok()
+        .and_then(|(_, home)| home)
+        .unwrap_or_else(|| daemon.paths.home.clone())
     };
     let paths = snapshots::expand_paths(
         &templates,
@@ -838,7 +805,7 @@ pub async fn reconcile(daemon: &Arc<Daemon>) -> Result<(), SableError> {
             .iter()
             .filter(|l| l.kind == sable_core::records::LeaseKind::PrefixLock)
             .find_map(|l| l.payload["prefix"].as_str().map(Utf8PathBuf::from));
-        let live = LiveSession::new(&session, game, prefix, None);
+        let live = LiveSession::new(&session, game, prefix, session.effective_home.clone());
         lock(&daemon.sessions).insert(session.id, live.clone());
         if let Some(tid) = session.target_id {
             let target = daemon.db.read(move |c| targets::get(c, tid)).await?;

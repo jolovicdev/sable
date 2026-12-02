@@ -93,6 +93,8 @@ pub struct Session {
     pub exit_code: Option<i32>,
     pub failure_reason: Option<String>,
     pub log_path: Utf8PathBuf,
+    #[serde(default)]
+    pub effective_home: Option<Utf8PathBuf>,
 }
 
 /// Host-state mutation owned by a session, recorded so it can be rolled back after a crash.

@@ -121,6 +121,9 @@ fn is_missing_game_db_error(err: &sable_db::DbError) -> bool {
 async fn refresh(daemon: &Arc<Daemon>, only: Option<GameId>) -> Result<(), SableError> {
     let client = sable_wine::download::api_http_client()?;
     let fetcher = make_fetcher(&client).await;
+    let single_game = only.is_some();
+    let mut dirty_since_emit = false;
+    let mut last_emit = std::time::Instant::now();
     for game in daemon
         .db
         .read(games::list)
@@ -198,12 +201,13 @@ async fn refresh(daemon: &Arc<Daemon>, only: Option<GameId>) -> Result<(), Sable
         if raw.is_empty() {
             continue;
         }
+        let process_dir = dir.clone();
         let processed = tokio::task::spawn_blocking(move || {
             raw.into_iter()
-                .filter_map(
-                    |(kind, src)| match sable_media::thumbs::process(&src, kind, &dir) {
+                .filter_map(|(kind, src)| {
+                    match sable_media::thumbs::process(&src, kind, &process_dir) {
                         Ok(p) => {
-                            if !src.as_str().ends_with(".webp") {
+                            if src.file_name().is_some_and(|n| n.starts_with("raw-")) {
                                 let _ = std::fs::remove_file(&src);
                             }
                             Some((kind, p))
@@ -215,8 +219,8 @@ async fn refresh(daemon: &Arc<Daemon>, only: Option<GameId>) -> Result<(), Sable
                             }
                             None
                         }
-                    },
-                )
+                    }
+                })
                 .collect::<Vec<_>>()
         })
         .await
@@ -245,12 +249,21 @@ async fn refresh(daemon: &Arc<Daemon>, only: Option<GameId>) -> Result<(), Sable
         if rows.is_empty() {
             continue;
         }
+        let existing_paths: HashMap<MediaKind, Utf8PathBuf> = assets
+            .iter()
+            .map(|a| (a.kind, a.local_path.clone()))
+            .collect();
+        let rows_for_cleanup: Vec<(MediaKind, Utf8PathBuf)> = rows
+            .iter()
+            .map(|r| (r.kind, r.local_path.clone()))
+            .collect();
         match daemon
             .db
             .write(move |tx| {
                 if games::get(tx, id)?.is_none() {
-                    return Ok(false);
+                    return Ok(Vec::new());
                 }
+                let mut committed = Vec::new();
                 for r in &rows {
                     if media::get(tx, r.game_id, r.kind)?
                         .is_some_and(|existing| existing.source == "manual")
@@ -258,19 +271,69 @@ async fn refresh(daemon: &Arc<Daemon>, only: Option<GameId>) -> Result<(), Sable
                         continue;
                     }
                     media::upsert(tx, r)?;
+                    committed.push((r.kind, r.local_path.clone()));
                 }
-                Ok(true)
+                Ok(committed)
             })
             .await
         {
-            Ok(true) => daemon.emit(Event::LibraryChanged { game: Some(id) }),
-            Ok(false) => continue,
+            Ok(committed) if !committed.is_empty() => {
+                for (kind, path) in &committed {
+                    sable_media::thumbs::prune_stale(&dir, *kind, path);
+                    if let Some(prev) = existing_paths.get(kind)
+                        && prev != path
+                        && prev.parent() == Some(dir.as_path())
+                    {
+                        let _ = std::fs::remove_file(prev);
+                    }
+                }
+                for (kind, path) in &rows_for_cleanup {
+                    if !committed.iter().any(|(ck, _)| ck == kind)
+                        && existing_paths.get(kind) != Some(path)
+                    {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                if single_game {
+                    daemon.emit(Event::LibraryChanged { game: Some(id) });
+                } else {
+                    dirty_since_emit = true;
+                    if last_emit.elapsed() >= std::time::Duration::from_secs(1) {
+                        daemon.emit(Event::LibraryChanged { game: None });
+                        dirty_since_emit = false;
+                        last_emit = std::time::Instant::now();
+                    }
+                }
+            }
+            Ok(_) => {
+                for (kind, path) in &rows_for_cleanup {
+                    if existing_paths.get(kind) != Some(path) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                continue;
+            }
             Err(err) if is_missing_game_db_error(&err) => {
+                for (kind, path) in &rows_for_cleanup {
+                    if existing_paths.get(kind) != Some(path) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
                 tracing::debug!(%err, game_id = %id, "skipping artwork update for removed game");
                 continue;
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                for (kind, path) in &rows_for_cleanup {
+                    if existing_paths.get(kind) != Some(path) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                return Err(err.into());
+            }
         }
+    }
+    if dirty_since_emit {
+        daemon.emit(Event::LibraryChanged { game: None });
     }
     Ok(())
 }
@@ -384,6 +447,12 @@ pub async fn set_media(
     let game = daemon.find_game(game_ref).await?;
     let lock = game_lock(game.id).await;
     let _game_guard = lock.lock().await;
+    let gid = game.id;
+    let previous_path = daemon
+        .db
+        .read(move |c| media::get(c, gid, kind))
+        .await?
+        .map(|a| a.local_path);
     let dir = daemon.paths.media().join(game.id.to_string());
     let (src, temp_file) = match input {
         MediaInput::Url(url) => {
@@ -415,6 +484,7 @@ pub async fn set_media(
     }
 
     let processed = process_res??;
+    let new_path = processed.path.clone();
 
     let asset = MediaAsset {
         game_id: game.id,
@@ -426,7 +496,19 @@ pub async fn set_media(
         secondary_oklch: processed.secondary,
         source: "manual".into(),
     };
-    daemon.db.write(move |tx| media::upsert(tx, &asset)).await?;
+    if let Err(err) = daemon.db.write(move |tx| media::upsert(tx, &asset)).await {
+        if previous_path.as_ref() != Some(&new_path) {
+            let _ = std::fs::remove_file(&new_path);
+        }
+        return Err(err.into());
+    }
+    sable_media::thumbs::prune_stale(&dir, kind, &new_path);
+    if let Some(prev) = &previous_path
+        && prev != &new_path
+        && prev.parent() == Some(dir.as_path())
+    {
+        let _ = std::fs::remove_file(prev);
+    }
     daemon.emit(Event::LibraryChanged {
         game: Some(game.id),
     });
