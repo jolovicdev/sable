@@ -103,16 +103,17 @@ async fn draining_waits_for_wineserver_to_exit_on_its_own() {
     let mut env = Env::new();
     env.start_daemon();
     let client = env.client().await;
-    let slug = add_game(&client, "Wine Drain", bin("fake-wine"), &["300"]).await;
+    let slug = add_game(&client, "Wine Drain", bin("fake-wine"), &["700"]).await;
 
     let (id, trace) = launch_and_trace(&client, &slug, Duration::from_secs(10)).await;
     let draining = first(&trace, SessionState::Draining).expect("never drained");
     let exited = first(&trace, SessionState::Exited).expect("never exited");
     assert!(draining >= Duration::from_millis(180), "{trace:?}");
-    assert!(draining < Duration::from_millis(290), "{trace:?}");
-    // wineserver starts with the game and lives 300 ms, outlasting the 200 ms foreground.
-    assert!(exited >= Duration::from_millis(290), "{trace:?}");
-    assert!(exited < Duration::from_millis(2000), "{trace:?}");
+    assert!(draining < Duration::from_millis(600), "{trace:?}");
+    // wineserver starts with the game and lives 700 ms, outlasting the 200 ms foreground.
+    assert!(exited >= Duration::from_millis(680), "{trace:?}");
+    assert!(exited - draining >= Duration::from_millis(100), "{trace:?}");
+    assert!(exited < Duration::from_millis(3000), "{trace:?}");
 
     let session = env.db().session(id).await;
     assert_eq!(session.exit_code, Some(0));

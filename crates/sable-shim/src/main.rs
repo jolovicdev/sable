@@ -1,9 +1,11 @@
 //! `sable-shim`: per-session subreaper supervisor spawned by `sabled`.
 
 mod logs;
+mod reaper;
 mod tree;
 
 use std::cell::Cell;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +21,7 @@ use sable_ipc::shim::{
 use sable_ipc::{LogStream, frame};
 
 use crate::logs::{LogFile, LogPipeline};
+use crate::reaper::{ReaperPipe, run_reaper, setup_reaper_pipe};
 use crate::tree::{Class, Classifier};
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -203,15 +206,26 @@ fn wait_for<T>(
 }
 
 fn build_command(cmd: &ShimCommand, working_dir: Option<&Utf8Path>) -> Command {
+    build_command_with_pass_fd(cmd, working_dir, None)
+}
+
+fn build_command_with_pass_fd(
+    cmd: &ShimCommand,
+    working_dir: Option<&Utf8Path>,
+    pass_fd: Option<RawFd>,
+) -> Command {
     use std::os::unix::process::CommandExt;
 
     let mut command = Command::new(&cmd.program);
     command.args(&cmd.args);
     // Ignored signals stay ignored across exec; the shim ignores SIGHUP, its children must not.
-    // SAFETY: signal() is async-signal-safe.
+    // SAFETY: signal() and fcntl() are async-signal-safe.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            if let Some(fd) = pass_fd {
+                libc::fcntl(fd, libc::F_SETFD, 0);
+            }
             Ok(())
         });
     }
@@ -353,8 +367,15 @@ impl Supervisor<'_> {
         let _ = child.wait();
     }
 
-    fn run(&self, primary: i32, started_at_ms: i64, inbox: &Receiver<DaemonToShim>) -> ShimExit {
+    fn run(
+        &self,
+        primary: i32,
+        started_at_ms: i64,
+        inbox: &Receiver<DaemonToShim>,
+        mut reaper_pipe: Option<ReaperPipe>,
+    ) -> ShimExit {
         let (mut phase, mut primary_status) = (ShimPhase::Bootstrapping, None);
+        let mut reaper_status: Option<libc::c_int> = None;
         let (mut drain_deadline, mut drain_timed_out) = (None, false);
         let (mut stopping, mut forced) = (false, false);
         let (mut saw_foreground, mut graceful_sent) = (false, false);
@@ -363,6 +384,13 @@ impl Supervisor<'_> {
         loop {
             if let Some(status) = reap(primary) {
                 primary_status = Some(status);
+            }
+            if reaper_status.is_none()
+                && let Some(pipe) = reaper_pipe.as_mut()
+                && let Some(status) = pipe.poll_status()
+            {
+                reaper_status = Some(status);
+                reaper_pipe = None;
             }
             while let Ok(msg) = inbox.try_recv() {
                 match msg {
@@ -390,6 +418,7 @@ impl Supervisor<'_> {
             }
 
             let members = self.members();
+            let primary_done = primary_status.is_some() || reaper_status.is_some();
             if members.is_empty() && primary_status.is_some() {
                 if phase != ShimPhase::Draining {
                     self.control.phase(ShimPhase::Draining);
@@ -414,7 +443,7 @@ impl Supervisor<'_> {
             } else {
                 self.foreground(&members).len()
             };
-            if shared && foreground == 0 && (primary_status.is_some() || stopping) {
+            if shared && foreground == 0 && (primary_done || stopping) {
                 if phase != ShimPhase::Draining {
                     self.control.phase(ShimPhase::Draining);
                 }
@@ -440,8 +469,7 @@ impl Supervisor<'_> {
                 }
                 ShimPhase::Bootstrapping if foreground == 0 => {
                     // Do not start draining while a bwrap/reaper wrapper is still launching the game.
-                    if primary_status.is_some() || saw_foreground || !has_wrapper_process(&members)
-                    {
+                    if primary_done || saw_foreground || !has_wrapper_process(&members) {
                         phase = ShimPhase::Draining;
                         drain_deadline = Some(Instant::now() + drain);
                         self.control.phase(phase);
@@ -481,7 +509,7 @@ impl Supervisor<'_> {
             std::thread::sleep(TICK);
         }
 
-        let (exit_code, signal) = match primary_status {
+        let (exit_code, signal) = match reaper_status.or(primary_status) {
             Some(s) if libc::WIFEXITED(s) => (Some(libc::WEXITSTATUS(s)), None),
             Some(s) if libc::WIFSIGNALED(s) => (None, Some(libc::WTERMSIG(s))),
             _ => (None, None),
@@ -525,62 +553,6 @@ impl Supervisor<'_> {
             *phase = ShimPhase::Draining;
             self.control.phase(*phase);
         }
-    }
-}
-
-/// Minimal in-sandbox subreaper (`sable-shim --reap -- <prog> [args...]`).
-///
-/// Bubblewrap's PID 1 exits (killing the whole PID namespace) as soon as its direct
-/// child exits. Running as PID 2 with `PR_SET_CHILD_SUBREAPER` keeps Wine's `wineserver`
-/// and double-forked game launchers alive until every descendant exits cleanly.
-fn run_reaper(mut args: impl Iterator<Item = String>) -> ExitCode {
-    let first = match args.next() {
-        Some(a) if a == "--" => args.next(),
-        other => other,
-    };
-    let Some(program) = first else {
-        eprintln!("sable-shim: --reap requires a command");
-        return ExitCode::from(2);
-    };
-    // SAFETY: plain prctl syscall with no memory safety preconditions.
-    unsafe {
-        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-    }
-    let child = match Command::new(&program).args(args).spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("sable-shim: cannot start {program}: {err}");
-            return ExitCode::from(127);
-        }
-    };
-    let primary = i32::try_from(child.id()).unwrap_or(i32::MAX);
-    drop(child);
-
-    let mut primary_status: Option<libc::c_int> = None;
-    loop {
-        let mut status: libc::c_int = 0;
-        // SAFETY: `status` is a valid out pointer for the duration of the call.
-        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
-        if pid < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if pid == primary {
-            primary_status = Some(status);
-        }
-    }
-
-    match primary_status {
-        Some(s) if libc::WIFEXITED(s) => {
-            ExitCode::from(u8::try_from(libc::WEXITSTATUS(s)).unwrap_or(1))
-        }
-        Some(s) if libc::WIFSIGNALED(s) => {
-            ExitCode::from(u8::try_from(128 + libc::WTERMSIG(s)).unwrap_or(1))
-        }
-        _ => ExitCode::SUCCESS,
     }
 }
 
@@ -654,14 +626,25 @@ fn main() -> ExitCode {
     let mut logs = LogPipeline::new(log_file, control.outbox.clone());
 
     let started_at_ms = now_ms();
-    let mut child = match build_command(&launch.command, Some(&launch.working_dir))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let (spawn_cmd, reaper_pipe, reaper_write_fd) = match setup_reaper_pipe(&launch.command) {
+        Some((patched, read_fd, write_fd)) => {
+            (patched, Some(ReaperPipe::new(read_fd)), Some(write_fd))
+        }
+        None => (launch.command.clone(), None, None),
+    };
+    let mut child = match build_command_with_pass_fd(
+        &spawn_cmd,
+        Some(&launch.working_dir),
+        reaper_write_fd.as_ref().map(AsRawFd::as_raw_fd),
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
     {
         Ok(child) => child,
         Err(err) => {
+            drop(reaper_write_fd);
             let message = format!("cannot start {}: {err}", launch.command.program);
             logs.note(&message);
             control.outbox.send(&ShimToDaemon::SpawnFailed { message });
@@ -681,6 +664,8 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Close our copy of the pipe write end immediately so EOF triggers if the child dies early.
+    drop(reaper_write_fd);
     let primary = i32::try_from(child.id()).unwrap_or(i32::MAX);
     if let Some(out) = child.stdout.take() {
         logs.capture(LogStream::Stdout, out);
@@ -714,7 +699,7 @@ fn main() -> ExitCode {
         shared_prefix: Cell::new(launch.shared_prefix),
         left_infrastructure: Cell::new(false),
     };
-    let exit = supervisor.run(primary, started_at_ms, &inbox);
+    let exit = supervisor.run(primary, started_at_ms, &inbox, reaper_pipe);
 
     logs.note(&match (exit.exit_code, exit.signal) {
         (Some(code), _) => format!("session ended, exit code {code}"),

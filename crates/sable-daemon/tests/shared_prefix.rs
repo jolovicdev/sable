@@ -471,3 +471,194 @@ async fn re_attached_session_snapshots_prefix_saves_after_exit() {
         std::fs::read_to_string(&session.log_path).unwrap_or_default()
     );
 }
+
+#[tokio::test]
+async fn sandboxed_shared_prefix_completes_first_game_while_wineserver_serves_second() {
+    let probe = std::process::Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"])
+        .status();
+    if !probe.is_ok_and(|s| s.success()) {
+        return;
+    }
+
+    let mut env = Env::new();
+    let bin = env.root.join("data/sable/runtimes/wine/fake-wine/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let write = |name: &str, body: &str| {
+        let path = bin.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write(
+        "wine",
+        r#"#!/bin/bash
+fifo="$WINEPREFIX/wineserver.fifo"
+lockfile="$WINEPREFIX/wineserver.lock"
+[ -p "$fifo" ] || mkfifo "$fifo" 2>/dev/null || true
+(
+    exec 9>"$lockfile"
+    flock -n 9 || exit 0
+    exec -a wineserver bash -c 'read -t 120 < "$1"' wineserver "$fifo"
+) &
+# Wait briefly until the lock is acquired so the server is definitely up.
+sleep 0.1
+if [ -n "${3:-}" ]; then
+    printf '%s' "$3" > "$HOME/save.txt"
+fi
+exec -a game sleep "${2:-1}"
+"#,
+    );
+    write(
+        "wineserver",
+        r#"#!/bin/bash
+fifo="$WINEPREFIX/wineserver.fifo"
+lockfile="$WINEPREFIX/wineserver.lock"
+case "$1" in
+    -k)
+        if [ -p "$fifo" ]; then
+            timeout 1 bash -c 'printf stop\\n > "$1"' _ "$fifo" 2>/dev/null || true
+        fi
+        ;;
+    -w)
+        if [ -f "$lockfile" ]; then
+            flock "$lockfile" true 2>/dev/null || true
+        fi
+        ;;
+esac
+exit 0
+"#,
+    );
+
+    env.start_daemon();
+    let client = env.client().await;
+    let prefix = Utf8PathBuf::from_path_buf(env.root.join("sb-shared-prefix")).unwrap();
+    let add_sandboxed = |title: &str, secs: &str, save_val: &str| {
+        let client = &client;
+        let prefix = prefix.clone();
+        let title = title.to_string();
+        let secs = secs.to_string();
+        let save_val = save_val.to_string();
+        async move {
+            let game_dir = prefix.parent().unwrap().join("games").join(&title);
+            std::fs::create_dir_all(&game_dir).unwrap();
+            let exe = game_dir.join(format!("{title}.exe"));
+            std::fs::write(&exe, b"MZ").unwrap();
+            let slug = client
+                .add_local_game(AddLocalGame {
+                    title,
+                    executable: exe,
+                    runner: "wine".into(),
+                    platform: None,
+                    args: vec![secs, save_val],
+                    working_dir: None,
+                    install_dir: Some(game_dir),
+                })
+                .await
+                .unwrap()
+                .game
+                .slug;
+            client
+                .ack(Request::SetConfig {
+                    scope: ConfigScopeRef::Game(slug.clone()),
+                    patch: ConfigPatch {
+                        prefix_path: Some(prefix),
+                        graceful_drain_ms: Some(500),
+                        save_paths: Some(vec!["$HOME/save.txt".into()]),
+                        sandbox: Some(sable_core::config::SandboxSpec {
+                            enabled: true,
+                            isolate_home: true,
+                            ..sable_core::config::SandboxSpec::default()
+                        }),
+                        ..ConfigPatch::default()
+                    },
+                })
+                .await
+                .unwrap();
+            slug
+        }
+    };
+
+    let first = add_sandboxed("SandboxedFirst", "1", "first-save").await;
+    let second = add_sandboxed("SandboxedSecond", "5", "second-save").await;
+    let mut events = client
+        .subscribe(Subscription {
+            logs: LogFilter::None,
+        })
+        .await
+        .unwrap();
+
+    let a = client.launch(first.clone(), None).await.unwrap();
+    wait_for(&mut events, a.id, SessionState::Running).await;
+    let b = client.launch(second, None).await.unwrap();
+    wait_for(&mut events, b.id, SessionState::Running).await;
+
+    let server_alive = || {
+        use std::os::fd::AsRawFd;
+        let Ok(f) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(prefix.join("wineserver.lock"))
+        else {
+            return false;
+        };
+        // SAFETY: flock on an owned file descriptor is safe.
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            // SAFETY: unlock before closing.
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+            false
+        } else {
+            true
+        }
+    };
+    assert!(server_alive(), "shared wineserver did not start");
+
+    // Game 1 finishes after ~1s and must complete promptly while Game 2 is still Running.
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        wait_for(&mut events, a.id, SessionState::Exited),
+    )
+    .await
+    .expect("first sandboxed game stayed stuck waiting for shared wineserver");
+
+    let first_detail = client.get_game(first).await.unwrap();
+    assert!(
+        first_detail
+            .snapshots
+            .iter()
+            .any(|s| s.trigger == SnapshotTrigger::PostExit),
+        "first game post-exit snapshot was delayed or missing"
+    );
+    let first_row = env.db().session(a.id).await;
+    assert_eq!(first_row.exit_code, Some(0));
+    assert!(
+        first_row.duration_seconds <= 3,
+        "first game accumulated extra playtime: {}s",
+        first_row.duration_seconds
+    );
+
+    // Shared wineserver and Game 2 must still be alive right after Game 1 finishes.
+    assert!(server_alive(), "shared wineserver died when game 1 exited");
+    let sable_ipc::Response::Status(status) = client.call(Request::Status).await.unwrap() else {
+        panic!("expected a status report");
+    };
+    assert!(
+        status
+            .sessions
+            .iter()
+            .any(|s| s.id == b.id && s.state == SessionState::Running),
+        "second sandboxed game did not stay running"
+    );
+
+    // Once Game 2 exits, release_and_drain tears down the shared wineserver cleanly.
+    wait_for(&mut events, b.id, SessionState::Exited).await;
+    assert_eq!(env.db().session(b.id).await.exit_code, Some(0));
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while server_alive() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !server_alive(),
+        "shared wineserver survived after second sandboxed game exited"
+    );
+}
