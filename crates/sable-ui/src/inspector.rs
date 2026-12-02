@@ -43,6 +43,8 @@ impl Tab {
                 Switch::Sandbox(SandboxToggle::IsolateHome),
                 Switch::Sandbox(SandboxToggle::IsolateNetwork),
                 Switch::Sandbox(SandboxToggle::ReadOnlyGameDir),
+                Switch::Sandbox(SandboxToggle::BlockX11),
+                Switch::Sandbox(SandboxToggle::SandboxInstallers),
                 Switch::Sandbox(SandboxToggle::AllowControllers),
             ],
             Self::Environment | Self::Saves => &[],
@@ -171,6 +173,8 @@ pub enum SandboxToggle {
     IsolateHome,
     IsolateNetwork,
     ReadOnlyGameDir,
+    BlockX11,
+    SandboxInstallers,
     AllowControllers,
 }
 
@@ -181,6 +185,8 @@ impl SandboxToggle {
             Self::IsolateHome => "Isolate home folder",
             Self::IsolateNetwork => "Block network access",
             Self::ReadOnlyGameDir => "Read-only game folder",
+            Self::BlockX11 => "Block host X11",
+            Self::SandboxInstallers => "Sandbox Windows installers",
             Self::AllowControllers => "Allow gamepads & controllers",
         }
     }
@@ -195,8 +201,14 @@ impl SandboxToggle {
                 "Unshare the network namespace so the game cannot reach the internet"
             }
             Self::ReadOnlyGameDir => "Mount the install directory read-only during play",
+            Self::BlockX11 => {
+                "Hide host X11 sockets to prevent keylogging (requires Wayland or gamescope)"
+            }
+            Self::SandboxInstallers => {
+                "Run Windows setup.exe and .msi installers inside Bubblewrap"
+            }
             Self::AllowControllers => {
-                "Pass through evdev and hidraw input devices into the sandbox"
+                "Pass through verified gamepad devices only (keyboards and security keys are blocked)"
             }
         }
     }
@@ -207,6 +219,8 @@ impl SandboxToggle {
             Self::IsolateHome => spec.isolate_home,
             Self::IsolateNetwork => spec.isolate_network,
             Self::ReadOnlyGameDir => spec.read_only_game_dir,
+            Self::BlockX11 => spec.block_x11,
+            Self::SandboxInstallers => spec.sandbox_installers,
             Self::AllowControllers => spec.allow_controllers,
         }
     }
@@ -217,6 +231,8 @@ impl SandboxToggle {
             Self::IsolateHome => spec.isolate_home = value,
             Self::IsolateNetwork => spec.isolate_network = value,
             Self::ReadOnlyGameDir => spec.read_only_game_dir = value,
+            Self::BlockX11 => spec.block_x11 = value,
+            Self::SandboxInstallers => spec.sandbox_installers = value,
             Self::AllowControllers => spec.allow_controllers = value,
         }
     }
@@ -244,6 +260,10 @@ pub enum Edit {
         toggle: SandboxToggle,
         value: bool,
         base: SandboxSpec,
+    },
+    SandboxLockout {
+        base: SandboxSpec,
+        block_x11: bool,
     },
     SandboxBinds {
         ro: Vec<Utf8PathBuf>,
@@ -408,6 +428,12 @@ pub fn apply(patch: &mut ConfigPatch, edit: Edit) {
         } => {
             let spec = patch.sandbox.get_or_insert(base);
             toggle.set(spec, value);
+        }
+        Edit::SandboxLockout { base, block_x11 } => {
+            let spec = patch.sandbox.get_or_insert(base);
+            let mut lockout = sable_core::config::SandboxPatch::lockout();
+            lockout.block_x11 = Some(block_x11);
+            spec.apply_patch(&lockout);
         }
         Edit::SandboxBinds { ro, rw, base } => {
             let spec = patch.sandbox.get_or_insert(base);

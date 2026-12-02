@@ -499,6 +499,7 @@ async fn services_artwork_metadata_achievements_and_sandbox_end_to_end() {
             args: vec![],
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap();
@@ -856,6 +857,7 @@ async fn media_hardening_metadata_preservation_ra_automatch_and_concurrent_sync(
             args: vec![],
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap();
@@ -932,6 +934,7 @@ async fn media_hardening_metadata_preservation_ra_automatch_and_concurrent_sync(
             args: vec![],
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap();

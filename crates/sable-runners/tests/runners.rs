@@ -793,11 +793,15 @@ fn sandbox_compatibility_rejects_and_falls_back_appropriately() {
         isolate_network: true,
         ..SandboxSpec::default()
     };
+    let x11_block = SandboxSpec {
+        enabled: true,
+        block_x11: true,
+        ..SandboxSpec::default()
+    };
 
     for (runner, program) in [
         (RunnerKind::Flatpak, "flatpak"),
         (RunnerKind::Steam, "/usr/bin/steam"),
-        (RunnerKind::ProtonUmu, "/opt/umu/umu-run"),
         (RunnerKind::Emulator("dolphin".into()), "flatpak"),
     ] {
         assert!(matches!(
@@ -806,6 +810,10 @@ fn sandbox_compatibility_rejects_and_falls_back_appropriately() {
         ));
         assert!(matches!(
             sandbox::check_compatibility(&runner, program, &net_iso, ConfigSource::Global),
+            Err(SableError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            sandbox::check_compatibility(&runner, program, &x11_block, ConfigSource::Global),
             Err(SableError::Unsupported { .. })
         ));
     }
@@ -818,21 +826,17 @@ fn sandbox_compatibility_rejects_and_falls_back_appropriately() {
             ConfigSource::Global
         )
         .unwrap(),
-        SandboxMode::HomeOnly
+        SandboxMode::Bwrap
     );
     assert_eq!(
         sandbox::check_compatibility(
             &RunnerKind::ProtonUmu,
-            "umu-run",
-            &SandboxSpec {
-                enabled: true,
-                isolate_home: false,
-                ..SandboxSpec::default()
-            },
-            ConfigSource::Runner
+            "/opt/umu/umu-run",
+            &SandboxSpec::lockout(),
+            ConfigSource::Game
         )
         .unwrap(),
-        SandboxMode::Bypass
+        SandboxMode::Bwrap
     );
     assert_eq!(
         sandbox::check_compatibility(
@@ -907,6 +911,7 @@ fn real_bwrap_isolates_home_and_hides_host_secrets() {
         executable: Utf8Path::new("/bin/sh"),
         prefix: None,
         runtime_dir: None,
+        umu_folders: None,
         save_paths: &[],
         mangohud_conf: None,
         ntsync: false,
@@ -990,7 +995,8 @@ fn sandbox_read_only_game_dir_and_save_paths_and_missing_bwrap() {
 
 #[test]
 fn sandbox_proton_global_falls_back_to_default_sandbox_home() {
-    let fx = Fixture::new();
+    let mut fx = Fixture::new();
+    fx.tools.bwrap = Some("/usr/bin/bwrap".into());
     let (game, target) = fx.game(RunnerKind::ProtonUmu);
     let global = ConfigPatch {
         sandbox: Some(SandboxSpec {
@@ -1012,14 +1018,21 @@ fn sandbox_proton_global_falls_back_to_default_sandbox_home() {
     let launch = prepare(&game, &target, cfg, &ctx, Some(&plan), None).unwrap();
 
     let expected_home = fx.data.join("sandboxes/x-game");
-    assert_eq!(launch.spec.program, umu.as_str());
-    assert_eq!(
-        launch.spec.env["HOME"].as_deref(),
-        Some(expected_home.as_str())
+    assert_eq!(launch.spec.program, "/usr/bin/bwrap");
+    assert!(launch.spec.args.contains(&umu.to_string()));
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--bind", expected_home.as_str(), fx.home.as_str()])
     );
-    assert_eq!(
-        launch.spec.env["UMU_FOLDERS_PATH"].as_deref(),
-        Some(fx.data.join("umu").as_str())
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--setenv", "UMU_FOLDERS_PATH", fx.data.join("umu").as_str()])
     );
 }
 
@@ -1028,6 +1041,8 @@ fn doctor_reports_bwrap_check() {
     let checks = sable_runners::doctor::checks(&[], None, &Ok(Vec::new()));
     let bwrap = checks.iter().find(|c| c.id == "bwrap").unwrap();
     assert_eq!(bwrap.title, "Bubblewrap sandbox");
+    assert!(checks.iter().any(|c| c.id == "bwrap-nested"));
+    assert!(checks.iter().any(|c| c.id == "landlock"));
 }
 
 #[test]
@@ -1089,6 +1104,7 @@ fn sandbox_normalize_and_symlink_safe_save_paths() {
         executable: &game_dir.join("run.sh"),
         prefix: None,
         runtime_dir: None,
+        umu_folders: None,
         save_paths: &save_paths,
         mangohud_conf: None,
         ntsync: false,
@@ -1142,6 +1158,7 @@ fn sandbox_isolate_home_protects_against_home_and_ancestors() {
             executable: &fx.home.join("game.sh"),
             prefix: None,
             runtime_dir: None,
+            umu_folders: None,
             save_paths: &[],
             mangohud_conf: None,
             ntsync: false,
@@ -1166,6 +1183,7 @@ fn sandbox_isolate_home_protects_against_home_and_ancestors() {
         executable: &home_exe,
         prefix: None,
         runtime_dir: None,
+        umu_folders: None,
         save_paths: &[],
         mangohud_conf: None,
         ntsync: false,
@@ -1256,6 +1274,7 @@ fn real_bwrap_xauthority_not_shadowed_and_save_symlink_rejected() {
         executable: Utf8Path::new("/bin/sh"),
         prefix: None,
         runtime_dir: None,
+        umu_folders: None,
         save_paths: &save_paths,
         mangohud_conf: None,
         ntsync: false,
@@ -1315,6 +1334,7 @@ fn sandbox_mounts_opt_non_usr_programs_and_appimages() {
         executable: &fx.root.join("games/x/run.sh"),
         prefix: None,
         runtime_dir: None,
+        umu_folders: None,
         save_paths: &[],
         mangohud_conf: None,
         ntsync: false,
@@ -1541,7 +1561,8 @@ fn resolve_sandbox_home_global_isolation_and_prepare_tool_sandboxing() {
         Err(SableError::RuntimeMissing { .. })
     ));
 
-    // prepare_tool under ProtonUmu with inherited global sandbox sets HomeOnly HOME + UMU_FOLDERS_PATH.
+    // prepare_tool under ProtonUmu with inherited global sandbox wraps umu-run in bwrap + UMU_FOLDERS_PATH.
+    fx.tools.bwrap = Some("/usr/bin/bwrap".into());
     let (proton_game, _) = fx.game(RunnerKind::ProtonUmu);
     let umu = fx.root.join("umu/umu-run");
     let proton_ctx = fx.ctx(Some(&umu), None);
@@ -1557,14 +1578,22 @@ fn resolve_sandbox_home_global_isolation_and_prepare_tool_sandboxing() {
         PrefixVerb::RunInPrefix,
     )
     .unwrap();
-    assert_eq!(proton_tool.spec.program, umu.as_str());
+    assert_eq!(proton_tool.spec.program, "/usr/bin/bwrap");
+    assert!(proton_tool.spec.args.contains(&umu.to_string()));
     assert_eq!(
-        proton_tool.spec.env["HOME"].as_deref(),
-        Some(global_sb_home.join("x-game").as_str())
+        proton_tool.effective_home.as_deref(),
+        Some(global_sb_home.join("x-game").as_path())
     );
     assert_eq!(
         proton_tool.spec.env["UMU_FOLDERS_PATH"].as_deref(),
         Some(fx.data.join("umu").as_str())
+    );
+    assert!(
+        proton_tool
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == fx.data.join("umu").as_str())
     );
 }
 
@@ -1625,6 +1654,7 @@ fn sandbox_hardening_x11_home_order_nested_mounts_reaper_and_validation() {
             executable: Utf8Path::new("/bin/true"),
             prefix: Some(&nested_prefix),
             runtime_dir: None,
+            umu_folders: None,
             save_paths: &[],
             mangohud_conf: None,
             ntsync: false,
@@ -1691,6 +1721,7 @@ fn sandbox_hardening_x11_home_order_nested_mounts_reaper_and_validation() {
             executable: Utf8Path::new("/bin/true"),
             prefix: None,
             runtime_dir: None,
+            umu_folders: None,
             save_paths: &[],
             mangohud_conf: None,
             ntsync: false,
@@ -1716,6 +1747,7 @@ fn sandbox_hardening_x11_home_order_nested_mounts_reaper_and_validation() {
             executable: Utf8Path::new("/bin/true"),
             prefix: None,
             runtime_dir: None,
+            umu_folders: None,
             save_paths: &[],
             mangohud_conf: None,
             ntsync: false,
@@ -1791,6 +1823,7 @@ fn sandbox_save_file_allows_atomic_rename_without_ebusy() {
         executable: &script,
         prefix: None,
         runtime_dir: None,
+        umu_folders: None,
         save_paths: &save_paths,
         mangohud_conf: None,
         ntsync: false,
@@ -1936,4 +1969,305 @@ fn wine_and_proton_default_dxvk_vkd3d_logging_and_respect_overrides() {
     .unwrap();
     assert!(!native.spec.env.contains_key("DXVK_LOG_LEVEL"));
     assert!(!native.spec.env.contains_key("VKD3D_DEBUG"));
+}
+
+#[test]
+fn lockout_proton_umu_bwrap_mounts_umu_folders_offline_env_and_auto_wayland() {
+    let mut fx = Fixture::new();
+    fx.tools.bwrap = Some("/usr/bin/bwrap".into());
+    fx.host.insert("WAYLAND_DISPLAY".into(), "wayland-0".into());
+    fx.host
+        .insert("XDG_RUNTIME_DIR".into(), "/run/user/1000".into());
+    fx.host.insert("DISPLAY".into(), ":0".into());
+    fx.host
+        .insert("SSH_AUTH_SOCK".into(), "/run/user/1000/ssh.sock".into());
+    fx.host.insert(
+        "DBUS_SESSION_BUS_ADDRESS".into(),
+        "unix:path=/run/user/1000/bus".into(),
+    );
+    let umu = fx.root.join("umu/umu-run");
+    std::fs::create_dir_all(umu.parent().unwrap()).unwrap();
+    std::fs::write(&umu, "#!/bin/sh\nexit 0\n").unwrap();
+
+    let (game, target) = fx.game(RunnerKind::ProtonUmu);
+    let patch = ConfigPatch {
+        sandbox: Some(SandboxSpec::lockout()),
+        ..ConfigPatch::default()
+    };
+    let cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&patch),
+        None,
+    );
+    let ctx = fx.ctx(Some(&umu), None);
+    let plan = plan_prefix(&game, &cfg, &ctx).unwrap().unwrap();
+    let launch = prepare(&game, &target, cfg, &ctx, Some(&plan), None).unwrap();
+
+    assert_eq!(launch.spec.program, "/usr/bin/bwrap");
+    assert!(launch.spec.args.contains(&"--unshare-net".to_string()));
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--tmpfs", "/dev/shm"])
+    );
+    for var in [
+        "DISPLAY",
+        "XAUTHORITY",
+        "SSH_AUTH_SOCK",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GPG_AGENT_INFO",
+    ] {
+        assert!(
+            launch
+                .spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--unsetenv", var]),
+            "expected --unsetenv {var}"
+        );
+    }
+    assert!(
+        !launch
+            .spec
+            .args
+            .iter()
+            .any(|a| a.contains("/tmp/.X11-unix")),
+        "block_x11 must not mount /tmp/.X11-unix"
+    );
+    let umu_dir = fx.data.join("umu");
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1] == umu_dir.as_str() && w[2] == umu_dir.as_str())
+    );
+    assert_eq!(
+        launch
+            .spec
+            .env
+            .get("UMU_RUNTIME_UPDATE")
+            .and_then(Option::as_deref),
+        Some("0")
+    );
+    assert_eq!(
+        launch
+            .spec
+            .env
+            .get("PROTON_ENABLE_WAYLAND")
+            .and_then(Option::as_deref),
+        Some("1")
+    );
+
+    // With gamescope enabled, PROTON_ENABLE_WAYLAND is not forced (gamescope provides private XWayland).
+    fx.tools.gamescope = Some("/usr/bin/gamescope".into());
+    let gs_patch = ConfigPatch {
+        sandbox: Some(SandboxSpec::lockout()),
+        gamescope: Some(GamescopeSpec::default()),
+        ..ConfigPatch::default()
+    };
+    let gs_cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&gs_patch),
+        None,
+    );
+    let gs_ctx = fx.ctx(Some(&umu), None);
+    let gs_launch = prepare(&game, &target, gs_cfg, &gs_ctx, Some(&plan), None).unwrap();
+    assert!(!gs_launch.spec.env.contains_key("PROTON_ENABLE_WAYLAND"));
+    assert!(
+        gs_launch
+            .spec
+            .args
+            .contains(&"/usr/bin/gamescope".to_string())
+    );
+}
+
+#[test]
+fn lockout_block_x11_rejects_pure_x11_session() {
+    let mut fx = Fixture::new();
+    fx.tools.bwrap = Some("/usr/bin/bwrap".into());
+    fx.host.insert("DISPLAY".into(), ":0".into());
+    let (game, mut target) = fx.game(RunnerKind::LinuxNative);
+    target.executable = "run.sh".into();
+    let patch = ConfigPatch {
+        sandbox: Some(SandboxSpec::lockout()),
+        ..ConfigPatch::default()
+    };
+    let cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&patch),
+        None,
+    );
+    let err = prepare(&game, &target, cfg, &fx.ctx(None, None), None, None).unwrap_err();
+    assert!(matches!(err, SableError::Unsupported { .. }));
+}
+
+#[test]
+fn gamepad_classifiers_accept_controllers_and_reject_keyboards_and_fido() {
+    // 64-bit sysfs key bitmask: word 4 (5th word from right) bit 48 is BTN_SOUTH (0x130).
+    let xbox_caps = format!("{:x} 0 0 0 0", 1usize << 48);
+    assert!(sandbox::is_gamepad_key_caps(&xbox_caps));
+
+    // Joystick BTN_TRIGGER (0x120 -> word 4 bit 32).
+    let stick_caps = format!("{:x} 0 0 0 0", 1usize << 32);
+    assert!(sandbox::is_gamepad_key_caps(&stick_caps));
+
+    // Standard keyboard: KEY_Q..=KEY_P (bits 16..=25 in word 0).
+    let kbd_caps = format!("{:x}", 0x03ff_0000usize);
+    assert!(!sandbox::is_gamepad_key_caps(&kbd_caps));
+
+    // Combo keyboard + gamepad must still be rejected.
+    let combo_caps = format!("{:x} 0 0 0 {:x}", 1usize << 48, 0x03ff_0000usize);
+    assert!(!sandbox::is_gamepad_key_caps(&combo_caps));
+
+    // Mouse only (BTN_LEFT = 0x110 -> word 4 bit 16).
+    let mouse_caps = format!("{:x} 0 0 0 0", 1usize << 16);
+    assert!(!sandbox::is_gamepad_key_caps(&mouse_caps));
+
+    // HID report descriptors:
+    // Generic Desktop (0x05, 0x01) + Gamepad (0x09, 0x05)
+    assert!(sandbox::is_gamepad_hid_descriptor(&[
+        0x05, 0x01, 0x09, 0x05, 0xA1, 0x01
+    ]));
+    // Generic Desktop (0x05, 0x01) + Joystick (0x09, 0x04)
+    assert!(sandbox::is_gamepad_hid_descriptor(&[
+        0x05, 0x01, 0x09, 0x04, 0xA1, 0x01
+    ]));
+    // Generic Desktop Keyboard (0x05, 0x01, 0x09, 0x06)
+    assert!(!sandbox::is_gamepad_hid_descriptor(&[
+        0x05, 0x01, 0x09, 0x06, 0xA1, 0x01
+    ]));
+    // FIDO Alliance U2F/FIDO2 security key (Usage Page 0xF1D0: 0x06, 0xD0, 0xF1)
+    assert!(!sandbox::is_gamepad_hid_descriptor(&[
+        0x06, 0xD0, 0xF1, 0x09, 0x01, 0xA1, 0x01
+    ]));
+    // Combo gamepad + FIDO must be rejected.
+    assert!(!sandbox::is_gamepad_hid_descriptor(&[
+        0x05, 0x01, 0x09, 0x05, 0x06, 0xD0, 0xF1, 0x09, 0x01
+    ]));
+}
+
+#[test]
+fn real_nested_bwrap_lockout_hides_home_blocks_x11_and_isolates_network() {
+    let Some(bwrap) = sable_wine::which("bwrap") else {
+        return;
+    };
+    if sandbox::probe_nested_bwrap(&bwrap).is_err() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+    let host_home = root.join("host_home");
+    let sandbox_home = root.join("sandbox_home");
+    let game_dir = root.join("game");
+    let umu_dir = root.join("umu");
+    let xdg_dir = root.join("xdg");
+    for d in [&host_home, &game_dir, &umu_dir, &xdg_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(host_home.join("secret.txt"), "top-secret").unwrap();
+    std::fs::write(xdg_dir.join("sabled.sock"), "daemon-sock").unwrap();
+
+    let host_env = BTreeMap::from([
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
+        ("XDG_RUNTIME_DIR".into(), xdg_dir.to_string()),
+        ("DISPLAY".into(), ":0".into()),
+        ("SSH_AUTH_SOCK".into(), "/tmp/host-ssh.sock".into()),
+        (
+            "DBUS_SESSION_BUS_ADDRESS".into(),
+            "unix:path=/tmp/host-dbus".into(),
+        ),
+    ]);
+
+    // Simulate pressure-vessel spawning an inner nested bwrap inside Sable's Lockout bwrap.
+    let inner_script = r#"
+        set -eu
+        test ! -e "$HOME/secret.txt"
+        test ! -e "$XDG_RUNTIME_DIR/sabled.sock"
+        test ! -e /tmp/.X11-unix
+        test -z "${DISPLAY:-}"
+        test -z "${XAUTHORITY:-}"
+        test -z "${SSH_AUTH_SOCK:-}"
+        test -z "${DBUS_SESSION_BUS_ADDRESS:-}"
+        test "${UMU_RUNTIME_UPDATE:-}" = "0"
+        ! touch "$1/should_fail_ro" 2>/dev/null
+        touch "$HOME/inside_nested_ok"
+        touch "$2/umu_var_ok"
+        touch /dev/shm/private_shm_ok
+    "#;
+    let mut base = ResolvedLaunchSpec::new(bwrap.as_str(), &game_dir)
+        .arg("--unshare-user")
+        .arg("--unshare-pid")
+        .arg("--ro-bind")
+        .arg("/")
+        .arg("/")
+        .arg("--bind")
+        .arg(host_home.as_str())
+        .arg(host_home.as_str())
+        .arg("--bind")
+        .arg(umu_dir.as_str())
+        .arg(umu_dir.as_str())
+        .arg("--dev")
+        .arg("/dev")
+        .arg("--tmpfs")
+        .arg("/dev/shm")
+        .arg("--proc")
+        .arg("/proc")
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(inner_script)
+        .arg("_")
+        .arg(game_dir.as_str())
+        .arg(umu_dir.as_str());
+    base.set_env("PATH", "/usr/bin:/bin");
+    base.set_env("WAYLAND_DISPLAY", "wayland-0");
+    base.set_env("XDG_RUNTIME_DIR", xdg_dir.as_str());
+    base.set_env("DISPLAY", ":0");
+    base.set_env("SSH_AUTH_SOCK", "/tmp/host-ssh.sock");
+
+    let ctx = SandboxMountContext {
+        host_home: &host_home,
+        sandbox_home: Some(&sandbox_home),
+        host_env: &host_env,
+        install_dir: Some(&game_dir),
+        working_dir: &game_dir,
+        executable: Utf8Path::new("/bin/sh"),
+        prefix: None,
+        runtime_dir: None,
+        umu_folders: Some(&umu_dir),
+        save_paths: &[],
+        mangohud_conf: None,
+        ntsync: false,
+        reaper: None,
+    };
+    let wrapped = sandbox::wrap_with_bwrap(&bwrap, base, &SandboxSpec::lockout(), &ctx).unwrap();
+    let mut cmd = std::process::Command::new(&wrapped.program);
+    cmd.args(&wrapped.args).env_clear();
+    for (k, v) in &wrapped.env {
+        if let Some(val) = v {
+            cmd.env(k, val);
+        }
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "nested Lockout bwrap failed ({}): stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(sandbox_home.join("inside_nested_ok").exists());
+    assert!(!host_home.join("inside_nested_ok").exists());
+    assert!(umu_dir.join("umu_var_ok").exists());
+    assert!(!game_dir.join("should_fail_ro").exists());
 }

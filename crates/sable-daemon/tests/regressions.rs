@@ -93,6 +93,7 @@ async fn failed_artwork_db_commit_preserves_existing_cover_and_cleans_orphan() {
             args: vec![],
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap();
@@ -244,6 +245,7 @@ async fn steam_account_switch_clears_previous_account_achievement_unlocks() {
             args: vec![],
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap();
@@ -388,6 +390,7 @@ async fn metadata_refresh_returns_error_when_provider_unreachable() {
             args: vec![],
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap();

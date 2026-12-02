@@ -279,13 +279,34 @@ pub fn checks(
     }
     match sable_wine::which("bwrap") {
         Some(bin) => match crate::sandbox::probe_bwrap(&bin) {
-            Ok(()) => out.push(check(
-                "bwrap",
-                "Bubblewrap sandbox",
-                CheckStatus::Pass,
-                format!("{bin} (user namespaces ok)"),
-                None,
-            )),
+            Ok(()) => {
+                out.push(check(
+                    "bwrap",
+                    "Bubblewrap sandbox",
+                    CheckStatus::Pass,
+                    format!("{bin} (user namespaces ok)"),
+                    None,
+                ));
+                match crate::sandbox::probe_nested_bwrap(&bin) {
+                    Ok(()) => out.push(check(
+                        "bwrap-nested",
+                        "Nested Bubblewrap (Proton Lockout)",
+                        CheckStatus::Pass,
+                        "nested user/PID namespaces ok (Proton umu-run sandboxing supported)",
+                        None,
+                    )),
+                    Err(err) => out.push(check(
+                        "bwrap-nested",
+                        "Nested Bubblewrap (Proton Lockout)",
+                        CheckStatus::Warn,
+                        format!("nested namespaces unavailable: {err}"),
+                        Some(
+                            "Proton (umu-run) sandboxing nests pressure-vessel inside Bubblewrap. \
+                             Check AppArmor userns restrictions or use standalone Wine for Lockout.",
+                        ),
+                    )),
+                }
+            }
             Err(err) => out.push(check(
                 "bwrap",
                 "Bubblewrap sandbox",
@@ -303,6 +324,22 @@ pub fn checks(
             CheckStatus::Info,
             "bwrap not found on PATH",
             Some("Install bubblewrap to enable per-game filesystem and network sandboxing."),
+        )),
+    }
+    match crate::sandbox::probe_landlock() {
+        Some(abi) => out.push(check(
+            "landlock",
+            "Linux Landlock LSM",
+            CheckStatus::Info,
+            format!("ABI v{abi} enabled"),
+            None,
+        )),
+        None => out.push(check(
+            "landlock",
+            "Linux Landlock LSM",
+            CheckStatus::Info,
+            "not enabled in kernel",
+            None,
         )),
     }
     out

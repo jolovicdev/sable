@@ -252,7 +252,14 @@ pub async fn prepare(
         && c.verb == PrefixVerb::WaitForExitAndRun
         && game.runner_kind == RunnerKind::Wine
     {
-        let wayland = config.wine_wayland.value.unwrap_or(false);
+        let use_gamescope = config.gamescope.value.is_some() && ctx.tools.gamescope.is_some();
+        let force_wayland = !use_gamescope
+            && config
+                .sandbox
+                .value
+                .as_ref()
+                .is_some_and(|sb| sb.enabled && sb.block_x11);
+        let wayland = config.wine_wayland.value.unwrap_or(false) || force_wayland;
         sable_wine::engine::set_graphics_driver(&p.prefix, wayland).map_err(&drop_claim)?;
     }
     let prepared = match what {

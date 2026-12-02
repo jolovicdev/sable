@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use sable_core::config::WineArch;
+use sable_core::config::{SandboxSpec, WineArch};
 use sable_core::records::{GameSource, InstallTransaction, InstallTxState};
 use sable_core::time::unix_now;
 use sable_core::{
-    ConfigPatch, EnvOp, Game, InstallState, LaunchTarget, RunnerKind, SableError, SourceId, TxId,
+    ConfigPatch, EnvOp, Game, InstallState, LaunchTarget, ResolvedLaunchSpec, RunnerKind,
+    SableError, SourceId, TxId,
 };
 use sable_db::repo::config_layers::{self, ConfigScope};
 use sable_db::repo::{games, install_tx, sources, targets};
@@ -19,6 +20,7 @@ use sable_installer::exec::{
     self, BoxFuture, ExecContext, InstallHost, Installed, WineAction, WineInvocation,
 };
 use sable_ipc::{Event, InstallPrompt, InstallRequest, InstallSource, PromptKind};
+use sable_runners::sandbox::{self, SandboxMountContext};
 use sable_wine::prefix_lock::{PrefixClaim, PrefixLocks, PrefixVerb};
 use sable_wine::runtime::{self, RuntimeKind};
 use tokio::sync::oneshot;
@@ -139,6 +141,8 @@ struct DaemonHost {
     label: String,
     log: Utf8PathBuf,
     progress: ProgressEmitter,
+    sandbox: Option<SandboxSpec>,
+    sandbox_home: Utf8PathBuf,
 }
 
 impl DaemonHost {
@@ -165,6 +169,18 @@ impl DaemonHost {
         env: BTreeMap<String, String>,
         cwd: &Utf8Path,
     ) -> Result<(), SableError> {
+        let env_opt: BTreeMap<String, Option<String>> =
+            env.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        self.run_spec(program, &args, &env_opt, cwd).await
+    }
+
+    async fn run_spec(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &BTreeMap<String, Option<String>>,
+        cwd: &Utf8Path,
+    ) -> Result<(), SableError> {
         ensure_parent(&self.log)?;
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -172,14 +188,24 @@ impl DaemonHost {
             .open(&self.log)?;
         let err = log.try_clone()?;
         std::fs::create_dir_all(cwd)?;
-        let mut child = tokio::process::Command::new(program)
-            .args(&args)
-            .envs(&env)
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(log)
             .stderr(err)
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        for (k, v) in env {
+            match v {
+                Some(val) => {
+                    cmd.env(k, val);
+                }
+                None => {
+                    cmd.env_remove(k);
+                }
+            }
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| missing_runtime(format!("{program} ({e})")))?;
         let status = loop {
@@ -248,18 +274,26 @@ impl DaemonHost {
 
         let mut env = inv.env.clone();
         env.insert("WINEPREFIX".into(), inv.prefix.to_string());
-        let cwd = match &inv.action {
+        let (cwd, setup_exe) = match &inv.action {
             WineAction::Exec {
-                working_dir: Some(w),
+                executable,
+                working_dir,
                 ..
-            } => w.clone(),
-            WineAction::Exec { executable, .. } => executable
-                .parent()
-                .filter(|p| !p.as_str().is_empty())
-                .map(Utf8Path::to_path_buf)
-                .unwrap_or_else(|| inv.prefix.clone()),
-            _ => inv.prefix.clone(),
+            } => {
+                let wd = working_dir
+                    .clone()
+                    .or_else(|| {
+                        executable
+                            .parent()
+                            .filter(|p| !p.as_str().is_empty())
+                            .map(Utf8Path::to_path_buf)
+                    })
+                    .unwrap_or_else(|| inv.prefix.clone());
+                (wd, Some(executable.clone()))
+            }
+            _ => (inv.prefix.clone(), None),
         };
+        let is_winetricks = matches!(inv.action, WineAction::Winetricks { .. });
         let wineserver = selected.wineserver_binary();
         let base = if let Some(umu) = umu {
             env.insert("PROTONPATH".into(), selected.path.to_string());
@@ -304,8 +338,91 @@ impl DaemonHost {
                 )
             }
         };
+
+        let effective_sandbox = match &self.sandbox {
+            Some(sb) => sb.enabled.then(|| sb.clone()),
+            None => cfg
+                .sandbox
+                .value
+                .as_ref()
+                .filter(|sb| sb.enabled && sb.sandbox_installers)
+                .cloned(),
+        };
+
+        let run_result = if let Some(sb) = effective_sandbox {
+            let bwrap = self
+                .daemon
+                .runners
+                .tools
+                .bwrap
+                .as_deref()
+                .ok_or_else(|| missing_runtime("bwrap (bubblewrap)"))?;
+            let install_sb = SandboxSpec {
+                enabled: true,
+                isolate_home: sb.isolate_home,
+                // Winetricks fetches runtime components over HTTP; keep network isolated for
+                // setup.exe, .msi, and wineboot when requested.
+                isolate_network: if is_winetricks {
+                    false
+                } else {
+                    sb.isolate_network
+                },
+                read_only_game_dir: true,
+                allow_controllers: false,
+                block_x11: sb.block_x11,
+                sandbox_installers: true,
+                extra_ro_binds: sb.extra_ro_binds,
+                extra_rw_binds: sb.extra_rw_binds,
+            };
+            if install_sb.block_x11 {
+                if is_proton {
+                    env.entry("PROTON_ENABLE_WAYLAND".into())
+                        .or_insert_with(|| "1".into());
+                } else if !shared {
+                    sable_wine::engine::set_graphics_driver(&inv.prefix, true)?;
+                }
+            }
+            let umu_folders = is_proton.then(|| self.daemon.paths.data.join("umu"));
+            let mut spec = ResolvedLaunchSpec::new(program, cwd.clone());
+            spec.args = args;
+            for (k, v) in env {
+                spec.set_env(k, v);
+            }
+            let host_env: BTreeMap<String, String> = std::env::vars().collect();
+            let norm_host_home = sandbox::normalize_path(&self.daemon.paths.home);
+            let setup_dir = setup_exe
+                .as_deref()
+                .and_then(Utf8Path::parent)
+                .filter(|p| !p.as_str().is_empty())
+                .filter(|p| !(install_sb.isolate_home && norm_host_home.starts_with(p)));
+            let fallback_exe = Utf8PathBuf::from(&spec.program);
+            let exe_path = setup_exe.as_deref().unwrap_or(fallback_exe.as_path());
+            let mount_ctx = SandboxMountContext {
+                host_home: &self.daemon.paths.home,
+                sandbox_home: install_sb
+                    .isolate_home
+                    .then_some(self.sandbox_home.as_path()),
+                host_env: &host_env,
+                install_dir: setup_dir,
+                working_dir: &cwd,
+                executable: exe_path,
+                prefix: Some(inv.prefix.as_path()),
+                runtime_dir: Some(selected.path.as_path()),
+                umu_folders: umu_folders.as_deref(),
+                save_paths: &[],
+                mangohud_conf: None,
+                ntsync: cfg.ntsync.value.unwrap_or(false),
+                reaper: None,
+            };
+            let wrapped = sandbox::wrap_with_bwrap(bwrap, spec, &install_sb, &mount_ctx)?;
+            self.run_spec(&wrapped.program, &wrapped.args, &wrapped.env, &cwd)
+                .await
+        } else {
+            self.run(&program, args, env, &cwd).await
+        };
+
         let server_env = BTreeMap::from([("WINEPREFIX".into(), inv.prefix.to_string())]);
-        if let Err(err) = self.run(&program, args, env, &cwd).await {
+        if let Err(err) = run_result {
             if !shared {
                 let _ = crate::runners::run_wineserver(
                     &wineserver,
@@ -449,6 +566,7 @@ async fn register(
     installed: &Installed,
     provider: &str,
     external: &str,
+    sandbox: Option<SandboxSpec>,
 ) -> Result<Game, SableError> {
     let runner: RunnerKind = plan
         .runner
@@ -469,6 +587,7 @@ async fn register(
     let mut patch = ConfigPatch {
         prefix_path: installed.prefix.clone(),
         wine_arch: plan.game.win32.then_some(WineArch::Win32),
+        sandbox,
         env: plan
             .env
             .iter()
@@ -546,6 +665,11 @@ async fn run_install_task(
     target: Utf8PathBuf,
     request: InstallRequest,
 ) {
+    let install_sandbox_home = daemon
+        .paths
+        .data
+        .join("sandboxes")
+        .join(format!("install-{tx_id}"));
     let host = DaemonHost {
         log: daemon
             .paths
@@ -558,6 +682,8 @@ async fn run_install_task(
         tx: tx_id,
         runner: plan.runner.parse().unwrap_or(RunnerKind::LinuxNative),
         label: plan.name.clone(),
+        sandbox: request.sandbox.clone(),
+        sandbox_home: install_sandbox_home.clone(),
     };
     let result = async {
         let cache = DownloadCache::new(&daemon.paths.downloads())?;
@@ -572,9 +698,20 @@ async fn run_install_task(
             provided_files: request.files,
         };
         let installed = exec::execute(&plan, &ctx, &host).await?;
-        register(&daemon, &plan, &installed, &provider, &external).await
+        register(
+            &daemon,
+            &plan,
+            &installed,
+            &provider,
+            &external,
+            request.sandbox,
+        )
+        .await
     }
     .await;
+    if install_sandbox_home.exists() {
+        let _ = std::fs::remove_dir_all(&install_sandbox_home);
+    }
     let (state, error, game) = match &result {
         Ok(game) => (InstallTxState::Completed, None, Some(game.slug.clone())),
         Err(SableError::Cancelled) => (InstallTxState::RolledBack, Some("cancelled".into()), None),

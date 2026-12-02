@@ -647,17 +647,43 @@ pub(super) fn settings_page(app: &App) -> Element<'_, Message> {
         .padding([8, 12])
         .style(btn_style(Btn::Primary(accent)))
         .on_press_maybe(enabled.then_some(Message::GlobalEdit(GlobalEdit::SandboxHomeSave)));
+    let lockout_action: Element<'_, Message> = if sb.is_lockout() {
+        container(icon_label(
+            icons::shield(12.0, SANDBOX),
+            "Lockout active",
+            SANDBOX,
+        ))
+        .padding([5, 10])
+        .style(panel(
+            Some(Color { a: 0.14, ..SANDBOX }),
+            (Color { a: 0.45, ..SANDBOX }, 1.0, 999.0),
+            None,
+        ))
+        .into()
+    } else {
+        button(icon_label(
+            icons::shield(13.0, on_accent(SANDBOX)),
+            "Apply Lockout",
+            on_accent(SANDBOX),
+        ))
+        .padding([6, 12])
+        .style(btn_style(Btn::Primary(SANDBOX)))
+        .on_press_maybe(enabled.then_some(Message::GlobalEdit(GlobalEdit::SandboxLockout)))
+        .into()
+    };
     let sandbox_card = card_box(
         column![
             row![
                 icons::shield(15.0, SANDBOX),
                 heading("Global Bubblewrap sandbox"),
+                Space::new().width(Fill),
+                lockout_action,
             ]
             .spacing(8)
             .align_y(Center),
             sb_row(
                 "Enable Bubblewrap sandbox by default",
-                "Isolate game processes from personal files and host services",
+                "Isolate game processes from personal files and host services (including Proton via nested namespaces)",
                 sb.enabled,
                 SandboxToggle::Enabled,
             ),
@@ -671,7 +697,7 @@ pub(super) fn settings_page(app: &App) -> Element<'_, Message> {
             hairline(),
             sb_row(
                 "Block network access",
-                "Disable network namespaces for offline games",
+                "Unshare the network namespace for offline games (blocks TCP, UDP, DNS, and LAN)",
                 sb.isolate_network,
                 SandboxToggle::IsolateNetwork,
             ),
@@ -684,8 +710,22 @@ pub(super) fn settings_page(app: &App) -> Element<'_, Message> {
             ),
             hairline(),
             sb_row(
+                "Block host X11",
+                "Hide host X11 sockets to prevent keylogging and input escapes (requires Wayland or gamescope)",
+                sb.block_x11,
+                SandboxToggle::BlockX11,
+            ),
+            hairline(),
+            sb_row(
+                "Sandbox Windows installers",
+                "Run setup.exe and .msi installers inside Bubblewrap with a read-only source folder",
+                sb.sandbox_installers,
+                SandboxToggle::SandboxInstallers,
+            ),
+            hairline(),
+            sb_row(
                 "Allow gamepads & controllers",
-                "Expose evdev and hidraw controller devices inside the sandbox",
+                "Pass through verified gamepad devices only (keyboards and security keys stay blocked)",
                 sb.allow_controllers,
                 SandboxToggle::AllowControllers,
             ),

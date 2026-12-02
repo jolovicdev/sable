@@ -67,6 +67,7 @@ async fn add_wine_game(client: &Client, title: &str, prefix: &Utf8PathBuf, secs:
             args: vec![secs.into()],
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap()
@@ -357,6 +358,7 @@ async fn installer_uses_configured_runtime_and_respects_prefix_lock() {
             target_dir: Some(Utf8PathBuf::from_path_buf(env.root.join("lib/shared-1")).unwrap()),
             inputs: Default::default(),
             files: Default::default(),
+            sandbox: None,
         })
         .await
         .unwrap();
@@ -393,6 +395,7 @@ async fn installer_uses_configured_runtime_and_respects_prefix_lock() {
             target_dir: Some(Utf8PathBuf::from_path_buf(env.root.join("lib/shared-2")).unwrap()),
             inputs: Default::default(),
             files: Default::default(),
+            sandbox: None,
         })
         .await
         .unwrap();
@@ -552,6 +555,7 @@ exit 0
                     args: vec![secs, save_val],
                     working_dir: None,
                     install_dir: Some(game_dir),
+                    sandbox: None,
                 })
                 .await
                 .unwrap()

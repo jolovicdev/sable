@@ -27,6 +27,7 @@ pub struct SandboxMountContext<'a> {
     pub executable: &'a Utf8Path,
     pub prefix: Option<&'a Utf8Path>,
     pub runtime_dir: Option<&'a Utf8Path>,
+    pub umu_folders: Option<&'a Utf8Path>,
     pub save_paths: &'a [String],
     pub mangohud_conf: Option<&'a Utf8Path>,
     pub ntsync: bool,
@@ -38,13 +39,31 @@ pub fn default_sandbox_home(data_dir: &Utf8Path, slug: &str) -> Utf8PathBuf {
     data_dir.join("sandboxes").join(slug)
 }
 
-/// Verifies that `bwrap` can create user namespaces and mount a minimal root.
-pub fn probe_bwrap(bin: &Utf8Path) -> Result<(), String> {
-    let true_bin = if Utf8Path::new("/bin/true").exists() {
+fn true_binary() -> &'static str {
+    if Utf8Path::new("/bin/true").exists() {
         "/bin/true"
     } else {
         "/usr/bin/true"
-    };
+    }
+}
+
+fn summarize_bwrap_failure(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let summary: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if summary.is_empty() {
+        format!("bwrap exited with {}", output.status)
+    } else {
+        summary.join("; ")
+    }
+}
+
+/// Verifies that `bwrap` can create user namespaces and mount a minimal root.
+pub fn probe_bwrap(bin: &Utf8Path) -> Result<(), String> {
+    let true_bin = true_binary();
     let output = std::process::Command::new(bin.as_str())
         .args([
             "--die-with-parent",
@@ -77,17 +96,69 @@ pub fn probe_bwrap(bin: &Utf8Path) -> Result<(), String> {
     if output.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let summary: Vec<&str> = stderr
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if summary.is_empty() {
-        Err(format!("bwrap exited with {}", output.status))
-    } else {
-        Err(summary.join("; "))
+    Err(summarize_bwrap_failure(&output))
+}
+
+/// Verifies that nested Bubblewrap user+PID namespaces work (required for sandboxing
+/// Proton `umu-run` / `pressure-vessel` inside an outer Sable sandbox).
+pub fn probe_nested_bwrap(bin: &Utf8Path) -> Result<(), String> {
+    let true_bin = true_binary();
+    let output = std::process::Command::new(bin.as_str())
+        .args([
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-pid",
+            "--unshare-uts",
+            "--unshare-net",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/run",
+            "--",
+            bin.as_str(),
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+            true_bin,
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot execute {bin}: {e}"))?;
+    if output.status.success() {
+        return Ok(());
     }
+    Err(summarize_bwrap_failure(&output))
+}
+
+/// Returns the supported Linux Landlock ABI version, or `None` if Landlock is disabled.
+pub fn probe_landlock() -> Option<i32> {
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+    // SAFETY: querying the Landlock ABI version with NULL attr and size 0 is read-only and cannot access memory.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    i32::try_from(abi).ok().filter(|&v| v >= 1)
 }
 
 /// Checks whether a runner can be wrapped with bubblewrap and selects the sandbox mode.
@@ -101,11 +172,14 @@ pub fn check_compatibility(
         return Ok(SandboxMode::Disabled);
     }
     let is_flatpak = program == "flatpak" || Utf8Path::new(program).file_name() == Some("flatpak");
+    let strict_opt = spec.isolate_network || spec.block_x11;
     match runner {
-        RunnerKind::LinuxNative | RunnerKind::Wine => Ok(SandboxMode::Bwrap),
+        RunnerKind::LinuxNative | RunnerKind::Wine | RunnerKind::ProtonUmu => {
+            Ok(SandboxMode::Bwrap)
+        }
         RunnerKind::Emulator(_) if !is_flatpak => Ok(SandboxMode::Bwrap),
         RunnerKind::Steam => {
-            if source >= ConfigSource::Game || spec.isolate_network {
+            if source >= ConfigSource::Game || strict_opt {
                 return Err(SableError::Unsupported {
                     message: "bubblewrap sandboxing is not supported for Steam games because Steam delegates launches to the host Steam client".into(),
                 });
@@ -117,7 +191,7 @@ pub fn check_compatibility(
             Ok(SandboxMode::Bypass)
         }
         RunnerKind::Flatpak | RunnerKind::Emulator(_) => {
-            if source >= ConfigSource::Game || spec.isolate_network {
+            if source >= ConfigSource::Game || strict_opt {
                 return Err(SableError::Unsupported {
                     message: "bubblewrap sandboxing is not supported for Flatpak runners because Flatpak already uses its own bubblewrap namespace".into(),
                 });
@@ -127,26 +201,6 @@ pub fn check_compatibility(
                 "bubblewrap cannot wrap Flatpak's internal bubblewrap sandbox; bypassing sandbox"
             );
             Ok(SandboxMode::Bypass)
-        }
-        RunnerKind::ProtonUmu => {
-            if source >= ConfigSource::Game || spec.isolate_network {
-                return Err(SableError::Unsupported {
-                    message: "bubblewrap sandboxing is not supported for Proton (umu-run) because pressure-vessel already creates an internal bubblewrap namespace".into(),
-                });
-            }
-            if spec.isolate_home {
-                tracing::warn!(
-                    runner = %runner,
-                    "bubblewrap cannot wrap Proton pressure-vessel; falling back to isolated HOME only"
-                );
-                Ok(SandboxMode::HomeOnly)
-            } else {
-                tracing::warn!(
-                    runner = %runner,
-                    "bubblewrap cannot wrap Proton pressure-vessel; bypassing sandbox"
-                );
-                Ok(SandboxMode::Bypass)
-            }
         }
     }
 }
@@ -191,6 +245,147 @@ fn dev_entries_with_prefix(prefix: &str) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Classifies a Linux sysfs `capabilities/key` hex bitmask as a gamepad/joystick.
+///
+/// Requires at least one `BTN_JOYSTICK..=BTN_THUMBR` (`0x120..=0x13f`) bit and rejects
+/// devices exposing standard alphabetic keyboard keys (`KEY_Q..=KEY_P`, bits `16..=25`).
+pub fn is_gamepad_key_caps(caps_hex: &str) -> bool {
+    let word_bits = usize::BITS as usize;
+    let words: Vec<usize> = caps_hex
+        .split_whitespace()
+        .rev()
+        .filter_map(|w| usize::from_str_radix(w, 16).ok())
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    let has_bit = |bit: usize| -> bool {
+        let word = bit / word_bits;
+        let off = bit % word_bits;
+        words.get(word).is_some_and(|w| (w & (1usize << off)) != 0)
+    };
+    if (16..=25).all(has_bit) {
+        return false;
+    }
+    (0x120..=0x13f).any(has_bit)
+}
+
+/// Classifies a raw USB/Bluetooth HID report descriptor as a gamepad or joystick.
+///
+/// Accepts Generic Desktop (`0x01`) Joystick (`0x04`) or Gamepad (`0x05`) usages and
+/// explicitly rejects keyboards (`0x01`/`0x06`) and FIDO/U2F security keys (`0xF1D0`).
+pub fn is_gamepad_hid_descriptor(desc: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut usage_page: u32 = 0;
+    let mut has_gamepad = false;
+    let mut has_sensitive = false;
+    while i < desc.len() {
+        let b = desc[i];
+        i += 1;
+        if b == 0xFE {
+            if i >= desc.len() {
+                break;
+            }
+            let data_len = usize::from(desc[i]);
+            i = i.saturating_add(2 + data_len);
+            continue;
+        }
+        let size = match b & 0x03 {
+            3 => 4,
+            n => usize::from(n),
+        };
+        if i + size > desc.len() {
+            break;
+        }
+        let mut val: u32 = 0;
+        for (shift, &byte) in desc[i..i + size].iter().enumerate() {
+            val |= u32::from(byte) << (shift * 8);
+        }
+        i += size;
+        let item_type = (b >> 2) & 0x03;
+        let tag = (b >> 4) & 0x0F;
+        match (item_type, tag) {
+            // Global Usage Page
+            (1, 0) => {
+                usage_page = val;
+                if usage_page == 0xF1D0 {
+                    has_sensitive = true;
+                }
+            }
+            // Local Usage
+            (2, 0) if usage_page == 0x01 => {
+                if matches!(val, 0x04 | 0x05) {
+                    has_gamepad = true;
+                } else if val == 0x06 {
+                    has_sensitive = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    has_gamepad && !has_sensitive
+}
+
+fn gamepad_input_nodes() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/dev/input") else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let s = name.to_str()?;
+            if s.starts_with("js") {
+                return Some(format!("/dev/input/{s}"));
+            }
+            if s.starts_with("event") {
+                let caps_path = format!("/sys/class/input/{s}/device/capabilities/key");
+                if let Ok(caps) = std::fs::read_to_string(&caps_path)
+                    && is_gamepad_key_caps(&caps)
+                {
+                    return Some(format!("/dev/input/{s}"));
+                }
+            }
+            None
+        })
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+fn hidraw_is_gamepad(name: &str) -> bool {
+    let desc_path = format!("/sys/class/hidraw/{name}/device/report_descriptor");
+    if let Ok(desc) = std::fs::read(&desc_path) {
+        return is_gamepad_hid_descriptor(&desc);
+    }
+    let input_dir = format!("/sys/class/hidraw/{name}/device/input");
+    let Ok(entries) = std::fs::read_dir(&input_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let caps_path = entry.path().join("capabilities/key");
+        std::fs::read_to_string(caps_path)
+            .ok()
+            .is_some_and(|c| is_gamepad_key_caps(&c))
+    })
+}
+
+fn gamepad_hidraw_nodes() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/dev") else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let s = name.to_str()?;
+            (s.starts_with("hidraw") && hidraw_is_gamepad(s)).then(|| format!("/dev/{s}"))
+        })
+        .collect();
+    nodes.sort();
+    nodes
 }
 
 /// Resolves `.` and `..` components lexically without touching the filesystem.
@@ -368,6 +563,10 @@ pub fn wrap_with_bwrap(
     let norm_exe = normalize_path(ctx.executable);
     let norm_prefix = ctx.prefix.map(normalize_path);
     let norm_runtime_dir = ctx.runtime_dir.map(normalize_path);
+    let norm_umu_folders = ctx
+        .umu_folders
+        .map(|p| validate_abs_path("umu_folders", p))
+        .transpose()?;
     let norm_reaper = ctx
         .reaper
         .map(|p| validate_abs_path("reaper", p))
@@ -397,6 +596,21 @@ pub fn wrap_with_bwrap(
         ));
     }
 
+    let xdg_runtime_dir = env_lookup(&spec.env, ctx.host_env, "XDG_RUNTIME_DIR").map(str::to_owned);
+    if sandbox.block_x11 {
+        let wayland_disp = env_lookup(&spec.env, ctx.host_env, "WAYLAND_DISPLAY");
+        let wayland_ok = match wayland_disp {
+            Some(w) if Utf8Path::new(w).is_absolute() => true,
+            Some(_) => xdg_runtime_dir.is_some(),
+            None => false,
+        };
+        if !wayland_ok {
+            return Err(SableError::Unsupported {
+                message: "blocking host X11 requires a Wayland session (WAYLAND_DISPLAY and XDG_RUNTIME_DIR must be set)".into(),
+            });
+        }
+    }
+
     let mut args = vec![
         "--die-with-parent".into(),
         "--new-session".into(),
@@ -410,14 +624,25 @@ pub fn wrap_with_bwrap(
         "--dev".into(),
         "/dev".into(),
         "--tmpfs".into(),
+        "/dev/shm".into(),
+        "--tmpfs".into(),
         "/tmp".into(),
         "--tmpfs".into(),
         "/run".into(),
         "--tmpfs".into(),
         "/var/tmp".into(),
-        "--unsetenv".into(),
-        "DBUS_SESSION_BUS_ADDRESS".into(),
     ];
+    for var in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DBUS_SYSTEM_BUS_ADDRESS",
+        "SSH_AUTH_SOCK",
+        "GPG_AGENT_INFO",
+        "SESSION_MANAGER",
+        "SYSTEMD_EXEC_PID",
+    ] {
+        push_flag(&mut args, "--unsetenv", var);
+        spec.env.remove(var);
+    }
 
     if sandbox.isolate_network {
         args.push("--unshare-net".into());
@@ -468,6 +693,8 @@ pub fn wrap_with_bwrap(
         "/etc/localtime",
         "/etc/passwd",
         "/etc/group",
+        "/etc/os-release",
+        "/usr/lib/os-release",
     ] {
         push_bind(&mut args, "--ro-bind-try", path, path);
     }
@@ -491,12 +718,16 @@ pub fn wrap_with_bwrap(
 
     push_bind(&mut args, "--dev-bind-try", "/dev/snd", "/dev/snd");
 
+    // Expose only verified gamepad/joystick nodes (never keyboards, mice, or FIDO/U2F security keys).
     if sandbox.allow_controllers {
-        push_bind(&mut args, "--dev-bind-try", "/dev/input", "/dev/input");
+        push_flag(&mut args, "--dir", "/dev/input");
+        for dev in gamepad_input_nodes() {
+            push_bind(&mut args, "--dev-bind-try", &dev, &dev);
+        }
         for path in ["/run/udev", "/sys/class/input", "/sys/class/hidraw"] {
             push_bind(&mut args, "--ro-bind-try", path, path);
         }
-        for dev in dev_entries_with_prefix("hidraw") {
+        for dev in gamepad_hidraw_nodes() {
             push_bind(&mut args, "--dev-bind-try", &dev, &dev);
         }
     }
@@ -547,7 +778,6 @@ pub fn wrap_with_bwrap(
     };
 
     // Recreate a private $XDG_RUNTIME_DIR so host daemon and shim sockets stay hidden.
-    let xdg_runtime_dir = env_lookup(&spec.env, ctx.host_env, "XDG_RUNTIME_DIR").map(str::to_owned);
     if let Some(xdg) = xdg_runtime_dir.as_deref() {
         let xdg_path = Utf8Path::new(xdg);
         let norm_xdg = normalize_path(xdg_path);
@@ -621,26 +851,33 @@ pub fn wrap_with_bwrap(
         push_bind(&mut args, "--ro-bind", conf.as_str(), conf.as_str());
     }
 
-    // Bind only the active X11 display socket read-only inside a private /tmp/.X11-unix dir,
-    // and place XAUTHORITY outside $HOME so home isolation never shadows it.
-    let display = env_lookup(&spec.env, ctx.host_env, "DISPLAY").map(str::to_owned);
-    if let Some(disp) = display.as_deref() {
-        if let Some(num) = parse_x11_display_num(disp) {
-            let sock = format!("/tmp/.X11-unix/X{num}");
-            push_flag(&mut args, "--dir", "/tmp/.X11-unix");
-            push_bind(&mut args, "--ro-bind-try", &sock, &sock);
-        }
-        let default_xauth = norm_host_home.join(".Xauthority");
-        let host_xauth = env_lookup(&spec.env, ctx.host_env, "XAUTHORITY")
-            .map(|p| normalize_path(Utf8Path::new(p)))
-            .or_else(|| default_xauth.exists().then_some(default_xauth));
-        if let Some(xauth_src) = host_xauth {
-            let xauth_dst = match xdg_runtime_dir.as_deref() {
-                Some(xdg) => format!("{}/sable-xauth", normalize_path(Utf8Path::new(xdg))),
-                None => "/run/sable-xauth".to_string(),
-            };
-            push_bind(&mut args, "--ro-bind-try", xauth_src.as_str(), &xauth_dst);
-            push_bind(&mut args, "--setenv", "XAUTHORITY", &xauth_dst);
+    // Host X11: either block completely (Wayland/gamescope only) or bind only the active
+    // X11 display socket read-only inside a private /tmp/.X11-unix dir.
+    if sandbox.block_x11 {
+        push_flag(&mut args, "--unsetenv", "DISPLAY");
+        push_flag(&mut args, "--unsetenv", "XAUTHORITY");
+        spec.env.remove("DISPLAY");
+        spec.env.remove("XAUTHORITY");
+    } else {
+        let display = env_lookup(&spec.env, ctx.host_env, "DISPLAY").map(str::to_owned);
+        if let Some(disp) = display.as_deref() {
+            if let Some(num) = parse_x11_display_num(disp) {
+                let sock = format!("/tmp/.X11-unix/X{num}");
+                push_flag(&mut args, "--dir", "/tmp/.X11-unix");
+                push_bind(&mut args, "--ro-bind-try", &sock, &sock);
+            }
+            let default_xauth = norm_host_home.join(".Xauthority");
+            let host_xauth = env_lookup(&spec.env, ctx.host_env, "XAUTHORITY")
+                .map(|p| normalize_path(Utf8Path::new(p)))
+                .or_else(|| default_xauth.exists().then_some(default_xauth));
+            if let Some(xauth_src) = host_xauth {
+                let xauth_dst = match xdg_runtime_dir.as_deref() {
+                    Some(xdg) => format!("{}/sable-xauth", normalize_path(Utf8Path::new(xdg))),
+                    None => "/run/sable-xauth".to_string(),
+                };
+                push_bind(&mut args, "--ro-bind-try", xauth_src.as_str(), &xauth_dst);
+                push_bind(&mut args, "--setenv", "XAUTHORITY", &xauth_dst);
+            }
         }
     }
 
@@ -740,6 +977,26 @@ pub fn wrap_with_bwrap(
         && !is_virtual_or_tmp_root(rt)
     {
         push_bind(&mut args, "--ro-bind", rt.as_str(), rt.as_str());
+    }
+    if let Some(umu_dir) = norm_umu_folders.as_deref()
+        && !is_system_mounted(umu_dir)
+        && !is_virtual_or_tmp_root(umu_dir)
+        && !(sandbox.isolate_home && norm_host_home.starts_with(umu_dir))
+    {
+        std::fs::create_dir_all(umu_dir)?;
+        push_bind(&mut args, "--bind", umu_dir.as_str(), umu_dir.as_str());
+        spec.set_env("UMU_FOLDERS_PATH", umu_dir.as_str());
+        push_bind(&mut args, "--setenv", "UMU_FOLDERS_PATH", umu_dir.as_str());
+        if sandbox.isolate_network {
+            for (k, v) in [
+                ("UMU_RUNTIME_UPDATE", "0"),
+                ("UMU_HTTP_RETRIES", "0"),
+                ("UMU_HTTP_TIMEOUT", "1"),
+            ] {
+                spec.set_env(k, v);
+                push_bind(&mut args, "--setenv", k, v);
+            }
+        }
     }
 
     let mut allowed_roots: Vec<&Utf8Path> = vec![effective_home.as_path()];
@@ -871,6 +1128,12 @@ pub fn wrap_with_bwrap(
             || merged_mounts.iter().any(|(d, _)| p.starts_with(d))
             || norm_runtime_dir.as_deref().is_some_and(|rt| {
                 !is_system_mounted(rt) && !is_virtual_or_tmp_root(rt) && p.starts_with(rt)
+            })
+            || norm_umu_folders.as_deref().is_some_and(|umu| {
+                !is_system_mounted(umu)
+                    && !is_virtual_or_tmp_root(umu)
+                    && !(sandbox.isolate_home && norm_host_home.starts_with(umu))
+                    && p.starts_with(umu)
             })
             || (!sandbox.isolate_home && p.starts_with(&norm_host_home))
             || single_file_bound.as_deref() == Some(p)

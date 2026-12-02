@@ -302,6 +302,36 @@ pub async fn cmd_config(client: &Client, action: ConfigAction) -> CliResult {
             .await?;
             println!("Reset {field}");
         }
+        ConfigAction::Lockout {
+            scope,
+            off,
+            allow_x11,
+        } => {
+            edit_config(client, &scope, |mut cur| {
+                if off {
+                    let mut sb = cur.sandbox.unwrap_or_default();
+                    sb.enabled = false;
+                    cur.sandbox = Some(sb);
+                } else {
+                    let mut sb = cur.sandbox.unwrap_or_default();
+                    let mut patch = sable_core::config::SandboxPatch::lockout();
+                    if allow_x11 {
+                        patch.block_x11 = Some(false);
+                    }
+                    sb.apply_patch(&patch);
+                    cur.sandbox = Some(sb);
+                }
+                Ok(cur)
+            })
+            .await?;
+            if off {
+                println!("Lockout disabled for {scope}");
+            } else if allow_x11 {
+                println!("Lockout enabled for {scope} (host X11 allowed)");
+            } else {
+                println!("Lockout enabled for {scope}");
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

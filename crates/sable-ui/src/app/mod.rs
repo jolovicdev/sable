@@ -114,6 +114,7 @@ pub struct GlobalSettingsState {
 pub enum GlobalEdit {
     Runtime(Option<String>),
     SandboxToggle(SandboxToggle, bool),
+    SandboxLockout,
     SandboxHomeField(String),
     SandboxHomeSave,
     BrowseSandboxHome,

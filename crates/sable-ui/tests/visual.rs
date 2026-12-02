@@ -519,7 +519,7 @@ fn settings_drawer_management_pages_and_deck_render() {
             read_only_game_dir: true,
             allow_controllers: true,
             extra_ro_binds: vec!["/opt/mods".into()],
-            extra_rw_binds: vec![],
+            ..SandboxSpec::default()
         }),
         env: [("PROTON_LOG".to_string(), EnvOp::set("1"))].into(),
         ..ConfigPatch::default()
@@ -679,8 +679,7 @@ fn settings_drawer_management_pages_and_deck_render() {
             isolate_network: false,
             read_only_game_dir: false,
             allow_controllers: true,
-            extra_ro_binds: vec![],
-            extra_rw_binds: vec![],
+            ..SandboxSpec::default()
         }),
         ..ConfigPatch::default()
     };
@@ -1361,7 +1360,7 @@ fn render_readme_screenshots() {
             read_only_game_dir: true,
             allow_controllers: true,
             extra_ro_binds: vec!["/home/xyz/Mods/SeamlessCoop".into()],
-            extra_rw_binds: vec![],
+            ..SandboxSpec::default()
         }),
         ..ConfigPatch::default()
     };

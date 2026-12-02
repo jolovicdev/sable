@@ -415,10 +415,55 @@ fn tab_sandbox<'a>(app: &'a App, r: &ResolvedConfig, accent: Color) -> Element<'
         );
     }
 
-    col = col.push(drawer_card(switch_row(
-        app,
-        Switch::Sandbox(SandboxToggle::Enabled),
-    )));
+    let resolved_sb = r.sandbox.value.clone().unwrap_or_default();
+    let lockout_action: Element<'_, InspectorMsg> = if resolved_sb.is_lockout() {
+        container(icon_label(
+            icons::shield(12.0, SANDBOX),
+            "Lockout active",
+            SANDBOX,
+        ))
+        .padding([5, 10])
+        .style(panel(
+            Some(Color { a: 0.14, ..SANDBOX }),
+            (Color { a: 0.45, ..SANDBOX }, 1.0, 999.0),
+            None,
+        ))
+        .into()
+    } else {
+        let block_x11 = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        button(icon_label(
+            icons::shield(13.0, on_accent(SANDBOX)),
+            "Enable Lockout",
+            on_accent(SANDBOX),
+        ))
+        .padding([6, 12])
+        .style(btn_style(Btn::Primary(SANDBOX)))
+        .on_press(InspectorMsg::Edit(Edit::SandboxLockout {
+            base: resolved_sb,
+            block_x11,
+        }))
+        .into()
+    };
+
+    col = col.push(drawer_card(
+        column![
+            switch_row(app, Switch::Sandbox(SandboxToggle::Enabled)),
+            hairline(),
+            row![
+                column![
+                    t("Lockout mode").font(UI_MEDIUM).color(TEXT),
+                    meta("One-click strict isolation: private home, no network, read-only game dir, and X11 blocked on Wayland."),
+                ]
+                .spacing(2)
+                .width(Fill),
+                lockout_action,
+            ]
+            .spacing(12)
+            .align_y(Center)
+            .padding([4, 0]),
+        ]
+        .spacing(4),
+    ));
 
     col = col.push(drawer_card(
         column![
@@ -428,6 +473,10 @@ fn tab_sandbox<'a>(app: &'a App, r: &ResolvedConfig, accent: Color) -> Element<'
             switch_row(app, Switch::Sandbox(SandboxToggle::IsolateNetwork)),
             hairline(),
             switch_row(app, Switch::Sandbox(SandboxToggle::ReadOnlyGameDir)),
+            hairline(),
+            switch_row(app, Switch::Sandbox(SandboxToggle::BlockX11)),
+            hairline(),
+            switch_row(app, Switch::Sandbox(SandboxToggle::SandboxInstallers)),
             hairline(),
             switch_row(app, Switch::Sandbox(SandboxToggle::AllowControllers)),
         ]

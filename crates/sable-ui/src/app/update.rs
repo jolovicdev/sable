@@ -752,8 +752,18 @@ fn handle_global_edit(app: &mut App, edit: GlobalEdit) -> Task<Message> {
                 inspector::SandboxToggle::IsolateHome => sp.isolate_home = Some(value),
                 inspector::SandboxToggle::IsolateNetwork => sp.isolate_network = Some(value),
                 inspector::SandboxToggle::ReadOnlyGameDir => sp.read_only_game_dir = Some(value),
+                inspector::SandboxToggle::BlockX11 => sp.block_x11 = Some(value),
+                inspector::SandboxToggle::SandboxInstallers => sp.sandbox_installers = Some(value),
                 inspector::SandboxToggle::AllowControllers => sp.allow_controllers = Some(value),
             }
+            sandbox = Some(sp);
+        }
+        GlobalEdit::SandboxLockout => {
+            let block_x11 = std::env::var_os("WAYLAND_DISPLAY").is_some();
+            let base = gs.patch.sandbox.clone().unwrap_or_default();
+            inspector::apply(&mut gs.patch, Edit::SandboxLockout { base, block_x11 });
+            let mut sp = sable_core::config::SandboxPatch::lockout();
+            sp.block_x11 = Some(block_x11);
             sandbox = Some(sp);
         }
         GlobalEdit::SandboxHomeField(v) => {
