@@ -1835,3 +1835,105 @@ fn sandbox_save_file_allows_atomic_rename_without_ebusy() {
     assert_eq!(std::fs::read_to_string(&game_slot).unwrap(), "new-game");
     assert!(!game_dir.join("should-be-ro").exists());
 }
+
+#[test]
+fn wine_and_proton_default_dxvk_vkd3d_logging_and_respect_overrides() {
+    let mut fx = Fixture::new();
+    let umu = fx.root.join("umu/umu-run");
+    let (proton_game, proton_target) = fx.game(RunnerKind::ProtonUmu);
+    let defaults = resolve_config(&ConfigPatch::builtin_defaults(), None, None, None, None);
+    let plan = plan_prefix(&proton_game, &defaults, &fx.ctx(Some(&umu), None))
+        .unwrap()
+        .unwrap();
+
+    // Default Proton launch gets stderr-only DXVK/vkd3d warnings.
+    let launch = prepare(
+        &proton_game,
+        &proton_target,
+        defaults.clone(),
+        &fx.ctx(Some(&umu), None),
+        Some(&plan),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        launch
+            .spec
+            .env
+            .get("DXVK_LOG_LEVEL")
+            .and_then(Option::as_deref),
+        Some("warn")
+    );
+    assert_eq!(
+        launch
+            .spec
+            .env
+            .get("DXVK_LOG_PATH")
+            .and_then(Option::as_deref),
+        Some("none")
+    );
+    assert_eq!(
+        launch
+            .spec
+            .env
+            .get("VKD3D_DEBUG")
+            .and_then(Option::as_deref),
+        Some("warn")
+    );
+
+    // Explicit Set, explicit Unset, and host_env overrides all take precedence over defaults.
+    fx.host.insert("DXVK_LOG_LEVEL".into(), "info".into());
+    let mut game_patch = ConfigPatch::default();
+    game_patch
+        .env
+        .insert("VKD3D_DEBUG".into(), EnvOp::set("none"));
+    game_patch.env.insert("DXVK_LOG_PATH".into(), EnvOp::Unset);
+    let overridden_cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&game_patch),
+        None,
+    );
+    let overridden = prepare(
+        &proton_game,
+        &proton_target,
+        overridden_cfg,
+        &fx.ctx(Some(&umu), None),
+        Some(&plan),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        overridden
+            .spec
+            .env
+            .get("DXVK_LOG_LEVEL")
+            .and_then(Option::as_deref),
+        Some("info")
+    );
+    assert_eq!(overridden.spec.env.get("DXVK_LOG_PATH"), Some(&None));
+    assert_eq!(
+        overridden
+            .spec
+            .env
+            .get("VKD3D_DEBUG")
+            .and_then(Option::as_deref),
+        Some("none")
+    );
+
+    // Native Linux games do not receive DXVK/vkd3d env vars.
+    let (native_game, mut native_target) = fx.game(RunnerKind::LinuxNative);
+    native_target.executable = "run.sh".into();
+    let native = prepare(
+        &native_game,
+        &native_target,
+        defaults,
+        &fx.ctx(None, None),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!native.spec.env.contains_key("DXVK_LOG_LEVEL"));
+    assert!(!native.spec.env.contains_key("VKD3D_DEBUG"));
+}

@@ -56,6 +56,21 @@ const STATIC_RULES: &[StaticRule] = &[
         "Prefix is running under a different Wine build",
         "Close other programs using this prefix, or launch them with the same runtime.",
     ),
+    (
+        "vulkan-device-lost",
+        |l| {
+            has_any(
+                l,
+                &[
+                    "vk_error_device_lost",
+                    "dxgi_error_device_hung",
+                    "dxgi_error_device_removed",
+                ],
+            ) || (l.contains("device lost") && has_any(l, &["vulkan", "vkd3d", "dxvk"]))
+        },
+        "Vulkan GPU device lost or hung",
+        "The GPU driver reset or timed out during rendering. Try disabling ray tracing or HDR, capping the frame rate, switching Proton versions, or checking GPU driver logs (dmesg / journalctl).",
+    ),
 ];
 
 const VCREDIST_DLLS: &str =
@@ -225,12 +240,19 @@ mod tests {
             "0024:err:module:import_dll Library VCRUNTIME140.dll (needed by L\"Game.exe\") not found",
             "err:vulkan:wine_vk_create_instance vkCreateInstance failed: VK_ERROR_INCOMPATIBLE_DRIVER",
             "eventfd: Too many open files",
+            "err:   vkd3d_wait_for_gpu_timeline_semaphore: Failed to wait for semaphore, vr -4 (VK_ERROR_DEVICE_LOST).",
         ];
         let hints = crash_hints(log);
         let ids: Vec<&str> = hints.iter().map(|h| h.id).collect();
         assert_eq!(
             ids,
-            ["missing-library", "vcredist", "vulkan-icd", "esync-limit"]
+            [
+                "missing-library",
+                "vcredist",
+                "vulkan-icd",
+                "esync-limit",
+                "vulkan-device-lost",
+            ]
         );
         assert_eq!(hints[0].title, "Missing shared library libSDL2-2.0.so.0");
         assert!(crash_hints(["all good"]).is_empty());
