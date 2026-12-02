@@ -16,7 +16,7 @@ use super::input::{on_key, on_pad};
 use super::{
     AchievementFilter, App, Command, DetailTab, GlobalEdit, Message, Mode, ack_task, client_slug,
     err, hash_path, hero_source, import_task, launch_task, load_artwork, load_detail_for,
-    load_games, load_section_data, reset_grid_scroll, save_global_task, sync_deck_hero,
+    load_section_data, patch_global_task, request_games_refresh, reset_grid_scroll, sync_deck_hero,
 };
 
 fn apply_detail(app: &mut App, detail: Box<GameDetail>) -> Task<Message> {
@@ -64,9 +64,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.client = Some(c.clone());
             app.connection_error = None;
             app.progress.clear();
+            app.games_refreshing = false;
+            app.games_dirty = false;
             let s = c.clone();
             let mut tasks = vec![
-                load_games(c),
+                request_games_refresh(app, c),
                 Task::perform(async move { s.status().await.map_err(err) }, Status),
             ];
             let sec_task = load_section_data(app, app.section);
@@ -77,27 +79,36 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.client = None;
             app.connection_error = Some(reason);
             app.progress.clear();
+            app.games_refreshing = false;
+            app.games_dirty = false;
         }
         Link(daemon::Link::Event(event)) => return on_event(app, *event),
         Games(Ok(games)) => {
+            app.games_refreshing = false;
             app.games_loaded = true;
             app.games = games;
             app.refilter();
             app.rebuild_palette_items();
-            let deck_task = sync_deck_hero(app);
+            let mut tasks = vec![sync_deck_hero(app)];
+            if app.games_dirty {
+                app.games_dirty = false;
+                if let Some(c) = app.client.clone() {
+                    tasks.push(request_games_refresh(app, c));
+                }
+            }
             if let Some(plan) = app.capture.as_mut()
                 && !plan.scheduled
             {
                 plan.scheduled = true;
                 let open_slug = plan.open.clone();
-                let wait = Task::perform(tokio::time::sleep(Duration::from_secs(4)), |()| Capture);
-                return match (open_slug, app.client.clone()) {
-                    (Some(slug), Some(c)) => {
-                        let det = load_detail_for(app, c, slug);
-                        Task::batch([det, wait, deck_task])
-                    }
-                    _ => Task::batch([wait, deck_task]),
-                };
+                tasks.push(Task::perform(
+                    tokio::time::sleep(Duration::from_secs(4)),
+                    |()| Capture,
+                ));
+                if let (Some(slug), Some(c)) = (open_slug, app.client.clone()) {
+                    tasks.push(load_detail_for(app, c, slug));
+                }
+                return Task::batch(tasks);
             }
             if let Some(detail_id) = app.detail.as_ref().map(|d| d.game.id) {
                 if let Some(slug) = app
@@ -107,8 +118,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     .map(|g| g.slug.clone())
                 {
                     if let Some(c) = app.client.clone() {
-                        let det = load_detail_for(app, c, slug);
-                        return Task::batch([det, deck_task]);
+                        tasks.push(load_detail_for(app, c, slug));
                     }
                 } else {
                     app.detail_seq = app.detail_seq.wrapping_add(1);
@@ -121,10 +131,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     app.zone = Zone::Grid(app.focus);
                 }
             }
-            return deck_task;
+            return Task::batch(tasks);
+        }
+        Games(Err(e)) => {
+            app.games_refreshing = false;
+            app.games_dirty = false;
+            app.notice = Some((e, true));
         }
         Status(Ok(st)) => app.sessions = st.sessions.into_iter().map(|s| (s.id, s)).collect(),
-        Games(Err(e)) | Detail(Err(e)) | Status(Err(e)) | Logs(_, Err(e)) | Done(Err(e)) => {
+        Detail(Err(e)) | Status(Err(e)) | Logs(_, Err(e)) | Done(Err(e)) => {
             app.notice = Some((e, true));
         }
         Detail(Ok(detail)) => return apply_detail(app, detail),
@@ -163,6 +178,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Done(Ok(text)) if !text.is_empty() => app.notice = Some((text, false)),
         Done(Ok(_)) => {}
+        DismissNotice => app.notice = None,
         Section(sec) => {
             app.detail_seq = app.detail_seq.wrapping_add(1);
             app.section = sec;
@@ -420,7 +436,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         ImportSource(src) => {
             if let Some(c) = app.client.clone() {
-                return import_task(c, src);
+                return import_task(c, src, None);
             }
         }
         ImportAll => {
@@ -435,15 +451,18 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                         .await
                         .map_err(err)
                     },
-                    Imported,
+                    |res| Imported(None, res),
                 );
             }
         }
-        Imported(Ok(summary)) => {
-            app.wizard.progress = None;
-            if app.wizard.open {
-                app.wizard.open = false;
-                app.wizard.error = None;
+        Imported(token, Ok(summary)) => {
+            if token.is_some() && app.wizard.import_token == token {
+                app.wizard.import_token = None;
+                app.wizard.progress = None;
+                if app.wizard.open {
+                    app.wizard.open = false;
+                    app.wizard.error = None;
+                }
             }
             app.notice = Some((
                 format!(
@@ -454,13 +473,16 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 false,
             ));
             if let Some(c) = app.client.clone() {
-                return load_games(c);
+                return request_games_refresh(app, c);
             }
         }
-        Imported(Err(e)) => {
-            app.wizard.progress = None;
-            if app.wizard.open {
-                app.wizard.error = Some(e.clone());
+        Imported(token, Err(e)) => {
+            if token.is_some() && app.wizard.import_token == token {
+                app.wizard.import_token = None;
+                app.wizard.progress = None;
+                if app.wizard.open {
+                    app.wizard.error = Some(e.clone());
+                }
             }
             app.notice = Some((e, true));
         }
@@ -552,7 +574,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 false,
             ));
             if let Some(c) = app.client.clone() {
-                return load_games(c);
+                return request_games_refresh(app, c);
             }
         }
         ServiceSynced(Err(e)) => app.notice = Some((e, true)),
@@ -644,8 +666,25 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.global_settings.loading = false;
             app.global_settings.error = Some(e);
         }
-        GlobalSaved(Ok(())) => {
-            app.global_settings.error = None;
+        GlobalSaved(Ok(patch)) => {
+            let gs = &mut app.global_settings;
+            let prev_home = gs
+                .patch
+                .sandbox_home
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let new_patch = patch.map(|b| *b).unwrap_or_default();
+            let new_home = new_patch
+                .sandbox_home
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            if gs.sandbox_home == prev_home {
+                gs.sandbox_home = new_home;
+            }
+            gs.patch = new_patch;
+            gs.error = None;
             app.notice = Some(("Global settings saved".into(), false));
         }
         GlobalSaved(Err(e)) => {
@@ -685,8 +724,18 @@ fn handle_global_edit(app: &mut App, edit: GlobalEdit) -> Task<Message> {
         return Task::none();
     }
     let gs = &mut app.global_settings;
+    let mut set = sable_core::ConfigPatch::default();
+    let mut clear = Vec::new();
+    let mut sandbox = None;
+    let mut mangohud_enabled = None;
     match edit {
-        GlobalEdit::Runtime(id) => gs.patch.runtime_id = id,
+        GlobalEdit::Runtime(id) => {
+            gs.patch.runtime_id = id.clone();
+            match id {
+                Some(v) => set.runtime_id = Some(v),
+                None => clear.push("runtime_id".to_string()),
+            }
+        }
         GlobalEdit::SandboxToggle(toggle, value) => {
             let base = gs.patch.sandbox.clone().unwrap_or_default();
             inspector::apply(
@@ -697,6 +746,15 @@ fn handle_global_edit(app: &mut App, edit: GlobalEdit) -> Task<Message> {
                     base,
                 },
             );
+            let mut sp = sable_core::config::SandboxPatch::default();
+            match toggle {
+                inspector::SandboxToggle::Enabled => sp.enabled = Some(value),
+                inspector::SandboxToggle::IsolateHome => sp.isolate_home = Some(value),
+                inspector::SandboxToggle::IsolateNetwork => sp.isolate_network = Some(value),
+                inspector::SandboxToggle::ReadOnlyGameDir => sp.read_only_game_dir = Some(value),
+                inspector::SandboxToggle::AllowControllers => sp.allow_controllers = Some(value),
+            }
+            sandbox = Some(sp);
         }
         GlobalEdit::SandboxHomeField(v) => {
             gs.sandbox_home = v;
@@ -704,7 +762,13 @@ fn handle_global_edit(app: &mut App, edit: GlobalEdit) -> Task<Message> {
         }
         GlobalEdit::SandboxHomeSave => {
             let home = gs.sandbox_home.clone();
-            inspector::apply(&mut gs.patch, Edit::SandboxHome(home));
+            inspector::apply(&mut gs.patch, Edit::SandboxHome(home.clone()));
+            let trimmed = home.trim();
+            if trimmed.is_empty() {
+                clear.push("sandbox_home".to_string());
+            } else {
+                set.sandbox_home = Some(camino::Utf8PathBuf::from(trimmed));
+            }
         }
         GlobalEdit::BrowseSandboxHome => {
             return Task::perform(
@@ -714,23 +778,36 @@ fn handle_global_edit(app: &mut App, edit: GlobalEdit) -> Task<Message> {
         }
         GlobalEdit::SandboxHomePicked(Some(path)) => {
             gs.sandbox_home = path.clone();
-            inspector::apply(&mut gs.patch, Edit::SandboxHome(path));
+            inspector::apply(&mut gs.patch, Edit::SandboxHome(path.clone()));
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                clear.push("sandbox_home".to_string());
+            } else {
+                set.sandbox_home = Some(camino::Utf8PathBuf::from(trimmed));
+            }
         }
         GlobalEdit::SandboxHomePicked(None) => return Task::none(),
-        GlobalEdit::GameMode(v) => gs.patch.gamemode = Some(v),
+        GlobalEdit::GameMode(v) => {
+            gs.patch.gamemode = Some(v);
+            set.gamemode = Some(v);
+        }
         GlobalEdit::MangoHud(v) => {
             gs.patch
                 .mangohud
                 .get_or_insert_with(Default::default)
                 .enabled = v;
+            mangohud_enabled = Some(v);
         }
-        GlobalEdit::InhibitSleep(v) => gs.patch.inhibit_sleep = Some(v),
+        GlobalEdit::InhibitSleep(v) => {
+            gs.patch.inhibit_sleep = Some(v);
+            set.inhibit_sleep = Some(v);
+        }
         GlobalEdit::RefreshAllMedia
         | GlobalEdit::RefreshAllMetadata
         | GlobalEdit::SyncAllAchievements => return Task::none(),
     }
     if let Some(c) = app.client.clone() {
-        return save_global_task(c, app.global_settings.patch.clone());
+        return patch_global_task(c, set, clear, sandbox, mangohud_enabled);
     }
     Task::none()
 }
@@ -752,7 +829,7 @@ fn run_command(app: &mut App, command: Command) -> Task<Message> {
             launch_task(c, slug, None),
         ]),
         Open(slug) => load_detail_for(app, c, slug),
-        Import(source) => import_task(c, source),
+        Import(source) => import_task(c, source, None),
         InstallProton => update(app, Message::InstallGeProton),
         InstallUmu => update(app, Message::InstallUmu),
         Doctor => update(app, Message::Section(self::Section::Health)),

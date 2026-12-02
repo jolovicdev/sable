@@ -6,7 +6,7 @@ use sable_ipc::Event;
 
 use crate::panels;
 
-use super::{App, LOG_LINES, Message, load_detail_for, load_games, load_runtimes_task};
+use super::{App, LOG_LINES, Message, load_detail_for, load_runtimes_task, request_games_refresh};
 
 pub(super) fn on_event(app: &mut App, event: Event) -> Task<Message> {
     match event {
@@ -31,7 +31,7 @@ pub(super) fn on_event(app: &mut App, event: Event) -> Task<Message> {
                 && let Some(c) = app.client.clone()
             {
                 let det = load_detail_for(app, c.clone(), info.game_slug);
-                return Task::batch([det, load_games(c)]);
+                return Task::batch([det, request_games_refresh(app, c)]);
             }
         }
         Event::Log { session, lines } => {
@@ -45,7 +45,7 @@ pub(super) fn on_event(app: &mut App, event: Event) -> Task<Message> {
         }
         Event::LibraryChanged { .. } => {
             if let Some(c) = app.client.clone() {
-                return load_games(c);
+                return request_games_refresh(app, c);
             }
         }
         Event::Progress(p) => {

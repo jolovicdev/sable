@@ -156,3 +156,68 @@ pub(super) fn deck_library(app: &App) -> Element<'_, Message> {
     let fg = column![top_bar, preview, container(grid(app)).height(Fill)];
     stack![backdrop, fg].width(Fill).height(Fill).into()
 }
+
+/// Renders launch/action errors, notices, and daemon reconnection warnings in Deck mode
+/// (where the desktop sidebar is hidden).
+pub(super) fn deck_status_banner(app: &App) -> Option<Element<'_, Message>> {
+    let (icon, message, color, bg, dismissible) = if let Some((note, is_err)) = &app.notice {
+        if *is_err {
+            (
+                icons::alert(15.0, ERROR),
+                note.clone(),
+                ERROR,
+                Color { a: 0.16, ..ERROR },
+                true,
+            )
+        } else {
+            (
+                icons::sparkles(15.0, TEXT_MUTED),
+                note.clone(),
+                TEXT,
+                ELEVATED,
+                true,
+            )
+        }
+    } else if let Some(err) = &app.connection_error {
+        (
+            icons::alert(15.0, WARN),
+            format!("Reconnecting to sabled: {err}"),
+            WARN,
+            Color { a: 0.14, ..WARN },
+            false,
+        )
+    } else {
+        return None;
+    };
+
+    let mut content = row![
+        icon,
+        text(message)
+            .size(SIZE_BODY)
+            .font(UI_MEDIUM)
+            .color(color)
+            .width(Fill),
+    ]
+    .spacing(10)
+    .align_y(Center);
+    if dismissible {
+        content = content.push(
+            button(icons::x(14.0, color))
+                .padding([4, 6])
+                .style(btn_style(Btn::Quiet(false)))
+                .on_press(Message::DismissNotice),
+        );
+    }
+
+    Some(
+        container(content)
+            .width(Fill)
+            .padding([10, 28])
+            .style(panel(
+                Some(bg),
+                (Color { a: 0.35, ..color }, 1.0, 0.0),
+                None,
+            ))
+            .into(),
+    )
+}

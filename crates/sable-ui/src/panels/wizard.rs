@@ -46,6 +46,8 @@ pub struct WizardState {
     pub answer: String,
     pub error: Option<String>,
     pub done: Option<String>,
+    /// Token identifying an in-flight import started from this wizard instance.
+    pub import_token: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +119,12 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
             w.open = true;
             w.kind = kind;
             w.error = None;
+            if kind != WizardKind::Import {
+                w.import_token = None;
+                if w.task.is_none() {
+                    w.progress = None;
+                }
+            }
         }
         Field(f, v) => match f {
             WizardField::Path => w.path = v,
@@ -253,9 +261,12 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
         }
         Import(source) => {
             if let Some(c) = app.client.clone() {
-                w.error = None;
-                w.progress = Some("Importing".into());
-                return import_task(c, source);
+                app.import_seq = app.import_seq.wrapping_add(1);
+                let token = app.import_seq;
+                app.wizard.import_token = Some(token);
+                app.wizard.error = None;
+                app.wizard.progress = Some("Importing".into());
+                return import_task(c, source, Some(token));
             }
         }
     }
