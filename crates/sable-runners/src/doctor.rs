@@ -277,5 +277,33 @@ pub fn checks(
     ] {
         out.push(tool(id, title, bins, status, hint));
     }
+    match sable_wine::which("bwrap") {
+        Some(bin) => match crate::sandbox::probe_bwrap(&bin) {
+            Ok(()) => out.push(check(
+                "bwrap",
+                "Bubblewrap sandbox",
+                CheckStatus::Pass,
+                format!("{bin} (user namespaces ok)"),
+                None,
+            )),
+            Err(err) => out.push(check(
+                "bwrap",
+                "Bubblewrap sandbox",
+                CheckStatus::Warn,
+                format!("{bin}: {err}"),
+                Some(
+                    "Unprivileged user namespaces may be restricted by AppArmor \
+                     (check `sysctl kernel.apparmor_restrict_unprivileged_userns`).",
+                ),
+            )),
+        },
+        None => out.push(check(
+            "bwrap",
+            "Bubblewrap sandbox",
+            CheckStatus::Info,
+            "bwrap not found on PATH",
+            Some("Install bubblewrap to enable per-game filesystem and network sandboxing."),
+        )),
+    }
     out
 }

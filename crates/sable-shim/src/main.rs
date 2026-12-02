@@ -276,6 +276,33 @@ fn session_members(cgroup_dir: Option<&Utf8Path>, shim_pid: i32) -> Vec<i32> {
     pids.into_iter().filter(|&pid| tree::is_live(pid)).collect()
 }
 
+fn is_wrapper_process(info: &tree::ProcInfo) -> bool {
+    let matches_wrapper =
+        |name: &str| matches!(name, "bwrap" | "pv-bwrap" | "srt-bwrap" | "sable-shim");
+    matches_wrapper(&info.argv0) || info.exe.as_deref().is_some_and(matches_wrapper)
+}
+
+fn has_wrapper_process(members: &[i32]) -> bool {
+    members
+        .iter()
+        .any(|&pid| tree::inspect(pid).is_some_and(|info| is_wrapper_process(&info)))
+}
+
+fn filter_graceful_stop_targets(
+    members: &[i32],
+    mut inspect: impl FnMut(i32) -> Option<tree::ProcInfo>,
+) -> Vec<i32> {
+    members
+        .iter()
+        .copied()
+        .filter(|&pid| !inspect(pid).is_some_and(|info| is_wrapper_process(&info)))
+        .collect()
+}
+
+fn graceful_stop_targets(members: &[i32]) -> Vec<i32> {
+    filter_graceful_stop_targets(members, tree::inspect)
+}
+
 struct Supervisor<'a> {
     launch: &'a ShimLaunch,
     control: &'a Control,
@@ -330,6 +357,7 @@ impl Supervisor<'_> {
         let (mut phase, mut primary_status) = (ShimPhase::Bootstrapping, None);
         let (mut drain_deadline, mut drain_timed_out) = (None, false);
         let (mut stopping, mut forced) = (false, false);
+        let (mut saw_foreground, mut graceful_sent) = (false, false);
         let drain = Duration::from_millis(self.launch.graceful_drain_ms);
 
         loop {
@@ -339,14 +367,26 @@ impl Supervisor<'_> {
             while let Ok(msg) = inbox.try_recv() {
                 match msg {
                     DaemonToShim::Stop { grace_ms } => {
-                        self.begin_stop(&mut stopping, &mut phase, &mut drain_deadline, grace_ms);
+                        self.begin_stop(
+                            &mut stopping,
+                            &mut graceful_sent,
+                            &mut phase,
+                            &mut drain_deadline,
+                            grace_ms,
+                        );
                     }
                     DaemonToShim::SharedPrefix(shared) => self.shared_prefix.set(shared),
                     _ => {}
                 }
             }
             if TERMINATE.swap(false, Ordering::SeqCst) {
-                self.begin_stop(&mut stopping, &mut phase, &mut drain_deadline, 3000);
+                self.begin_stop(
+                    &mut stopping,
+                    &mut graceful_sent,
+                    &mut phase,
+                    &mut drain_deadline,
+                    3000,
+                );
             }
 
             let members = self.members();
@@ -355,6 +395,18 @@ impl Supervisor<'_> {
                     self.control.phase(ShimPhase::Draining);
                 }
                 break;
+            }
+            if stopping && !forced && !graceful_sent {
+                let candidates = if self.shared_prefix.get() {
+                    self.foreground(&members)
+                } else {
+                    members.clone()
+                };
+                let targets = graceful_stop_targets(&candidates);
+                if !targets.is_empty() {
+                    signal_all(&targets, libc::SIGTERM);
+                    graceful_sent = true;
+                }
             }
             let shared = self.shared_prefix.get();
             let foreground = if stopping && !shared {
@@ -381,11 +433,21 @@ impl Supervisor<'_> {
                         self.logs
                             .note("foreground process appeared again, resuming");
                     }
+                    saw_foreground = true;
                     phase = ShimPhase::Running;
                     drain_deadline = None;
                     self.control.phase(phase);
                 }
-                ShimPhase::Bootstrapping | ShimPhase::Running if foreground == 0 => {
+                ShimPhase::Bootstrapping if foreground == 0 => {
+                    // Do not start draining while a bwrap/reaper wrapper is still launching the game.
+                    if primary_status.is_some() || saw_foreground || !has_wrapper_process(&members)
+                    {
+                        phase = ShimPhase::Draining;
+                        drain_deadline = Some(Instant::now() + drain);
+                        self.control.phase(phase);
+                    }
+                }
+                ShimPhase::Running if foreground == 0 => {
                     phase = ShimPhase::Draining;
                     drain_deadline = Some(Instant::now() + drain);
                     self.control.phase(phase);
@@ -437,6 +499,7 @@ impl Supervisor<'_> {
     fn begin_stop(
         &self,
         stopping: &mut bool,
+        graceful_sent: &mut bool,
         phase: &mut ShimPhase,
         deadline: &mut Option<Instant>,
         grace_ms: u64,
@@ -447,12 +510,16 @@ impl Supervisor<'_> {
         *stopping = true;
         self.logs.note("stop requested, sending SIGTERM");
         let members = self.members();
-        let targets = if self.shared_prefix.get() {
+        let candidates = if self.shared_prefix.get() {
             self.foreground(&members)
         } else {
             members
         };
-        signal_all(&targets, libc::SIGTERM);
+        let targets = graceful_stop_targets(&candidates);
+        if !targets.is_empty() {
+            signal_all(&targets, libc::SIGTERM);
+            *graceful_sent = true;
+        }
         *deadline = Some(Instant::now() + Duration::from_millis(grace_ms));
         if *phase != ShimPhase::Draining {
             *phase = ShimPhase::Draining;
@@ -461,7 +528,68 @@ impl Supervisor<'_> {
     }
 }
 
+/// Minimal in-sandbox subreaper (`sable-shim --reap -- <prog> [args...]`).
+///
+/// Bubblewrap's PID 1 exits (killing the whole PID namespace) as soon as its direct
+/// child exits. Running as PID 2 with `PR_SET_CHILD_SUBREAPER` keeps Wine's `wineserver`
+/// and double-forked game launchers alive until every descendant exits cleanly.
+fn run_reaper(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let first = match args.next() {
+        Some(a) if a == "--" => args.next(),
+        other => other,
+    };
+    let Some(program) = first else {
+        eprintln!("sable-shim: --reap requires a command");
+        return ExitCode::from(2);
+    };
+    // SAFETY: plain prctl syscall with no memory safety preconditions.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+    let child = match Command::new(&program).args(args).spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("sable-shim: cannot start {program}: {err}");
+            return ExitCode::from(127);
+        }
+    };
+    let primary = i32::try_from(child.id()).unwrap_or(i32::MAX);
+    drop(child);
+
+    let mut primary_status: Option<libc::c_int> = None;
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: `status` is a valid out pointer for the duration of the call.
+        let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+        if pid < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if pid == primary {
+            primary_status = Some(status);
+        }
+    }
+
+    match primary_status {
+        Some(s) if libc::WIFEXITED(s) => {
+            ExitCode::from(u8::try_from(libc::WEXITSTATUS(s)).unwrap_or(1))
+        }
+        Some(s) if libc::WIFSIGNALED(s) => {
+            ExitCode::from(u8::try_from(128 + libc::WTERMSIG(s)).unwrap_or(1))
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
 fn main() -> ExitCode {
+    let mut raw_args = std::env::args().skip(1).peekable();
+    if raw_args.peek().map(String::as_str) == Some("--reap") {
+        let _ = raw_args.next();
+        return run_reaper(raw_args);
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(err) => {
@@ -618,4 +746,73 @@ fn main() -> ExitCode {
         logs.finish(Duration::from_secs(2));
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::ProcInfo;
+
+    #[test]
+    fn graceful_stop_excludes_bwrap_and_pv_bwrap() {
+        let procs = [
+            (
+                10,
+                Some(ProcInfo {
+                    pid: 10,
+                    argv0: "bwrap".into(),
+                    exe: Some("bwrap".into()),
+                }),
+            ),
+            (
+                11,
+                Some(ProcInfo {
+                    pid: 11,
+                    argv0: "srt-bwrap".into(),
+                    exe: Some("srt-bwrap".into()),
+                }),
+            ),
+            (
+                12,
+                Some(ProcInfo {
+                    pid: 12,
+                    argv0: "pv-bwrap".into(),
+                    exe: None,
+                }),
+            ),
+            (
+                13,
+                Some(ProcInfo {
+                    pid: 13,
+                    argv0: "sable-shim".into(),
+                    exe: Some("sable-shim".into()),
+                }),
+            ),
+            (
+                14,
+                Some(ProcInfo {
+                    pid: 14,
+                    argv0: "game.x86_64".into(),
+                    exe: Some("game.x86_64".into()),
+                }),
+            ),
+            (
+                15,
+                Some(ProcInfo {
+                    pid: 15,
+                    argv0: "wineserver".into(),
+                    exe: Some("wineserver".into()),
+                }),
+            ),
+            (16, None),
+        ];
+        let pids: Vec<i32> = procs.iter().map(|(pid, _)| *pid).collect();
+        let targets = filter_graceful_stop_targets(&pids, |pid| {
+            procs
+                .iter()
+                .find(|(p, _)| *p == pid)
+                .and_then(|(_, i)| i.clone())
+        });
+        assert_eq!(targets, vec![14, 15, 16]);
+    }
 }

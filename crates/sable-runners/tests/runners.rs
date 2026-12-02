@@ -1,13 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use sable_core::config::{DllOverrideMode, GamescopeSpec};
+use sable_core::config::{ConfigSource, DllOverrideMode, GamescopeSpec, MangoHudSpec, SandboxSpec};
 use sable_core::{
-    ConfigPatch, EnvOp, Game, LaunchTarget, RunnerKind, SableError, WineTool, resolve_config,
+    ConfigPatch, EnvOp, Game, LaunchTarget, ResolvedLaunchSpec, RunnerKind, SableError, WineTool,
+    resolve_config,
 };
+use sable_runners::launch::resolve_sandbox_home;
 use sable_runners::manifest::{EmulatorRegistry, Installation};
+use sable_runners::sandbox::{self, SandboxMode, SandboxMountContext};
 use sable_runners::wrappers::Tools;
 use sable_runners::{RunnerContext, plan_prefix, prepare, prepare_tool};
 use sable_wine::prefix_lock::PrefixVerb;
@@ -199,6 +203,7 @@ impl Fixture {
             session_dir: &self.session,
             data_dir: &self.data,
             source,
+            reaper: None,
         }
     }
 
@@ -508,4 +513,1144 @@ fn wine_tools_run_in_the_game_prefix() {
         ),
         Err(SableError::Unsupported { .. })
     ));
+}
+
+#[test]
+fn sandbox_wrapper_order_gamemode_bwrap_gamescope_mangohud() {
+    let mut fx = Fixture::new();
+    fx.tools = Tools {
+        gamescope: Some("/usr/bin/gamescope".into()),
+        mangohud: Some("/usr/bin/mangohud".into()),
+        gamemoderun: Some("/usr/bin/gamemoderun".into()),
+        bwrap: Some("/usr/bin/bwrap".into()),
+    };
+    let (game, mut target) = fx.game(RunnerKind::LinuxNative);
+    target.executable = "run.sh".into();
+    target.args = vec!["--flag".into()];
+
+    let patch = ConfigPatch {
+        gamescope: Some(GamescopeSpec {
+            output_width: Some(1920),
+            output_height: Some(1080),
+            ..GamescopeSpec::default()
+        }),
+        mangohud: Some(MangoHudSpec {
+            enabled: true,
+            ..MangoHudSpec::default()
+        }),
+        gamemode: Some(true),
+        sandbox: Some(SandboxSpec {
+            enabled: true,
+            ..SandboxSpec::default()
+        }),
+        ..ConfigPatch::default()
+    };
+    let cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&patch),
+        None,
+    );
+    let launch = prepare(&game, &target, cfg, &fx.ctx(None, None), None, None).unwrap();
+
+    // Outermost wrapper is gamemoderun -> bwrap -> gamescope (--mangoapp) -> game.
+    assert_eq!(launch.spec.program, "/usr/bin/gamemoderun");
+    assert_eq!(launch.spec.args[0], "/usr/bin/bwrap");
+    let sep = launch.spec.args.iter().position(|a| a == "--").unwrap();
+    assert_eq!(launch.spec.args[sep + 1], "/usr/bin/gamescope");
+    let gs_sep = launch.spec.args[sep + 2..]
+        .iter()
+        .position(|a| a == "--")
+        .unwrap()
+        + sep
+        + 2;
+    assert!(launch.spec.args[sep + 2..gs_sep].contains(&"--mangoapp".to_string()));
+    assert_eq!(
+        &launch.spec.args[gs_sep + 1..],
+        &[fx.root.join("games/x/run.sh").as_str(), "--flag"]
+    );
+    assert!(!launch.spec.args[..sep].contains(&"--unshare-ipc".to_string()));
+
+    // Without gamescope, MangoHud runs inside bwrap as its own wrapper.
+    let patch_no_gs = ConfigPatch {
+        mangohud: Some(MangoHudSpec {
+            enabled: true,
+            ..MangoHudSpec::default()
+        }),
+        gamemode: Some(true),
+        sandbox: Some(SandboxSpec {
+            enabled: true,
+            ..SandboxSpec::default()
+        }),
+        ..ConfigPatch::default()
+    };
+    let cfg_no_gs = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&patch_no_gs),
+        None,
+    );
+    let launch_no_gs = prepare(&game, &target, cfg_no_gs, &fx.ctx(None, None), None, None).unwrap();
+    assert_eq!(launch_no_gs.spec.program, "/usr/bin/gamemoderun");
+    assert_eq!(launch_no_gs.spec.args[0], "/usr/bin/bwrap");
+    let sep2 = launch_no_gs
+        .spec
+        .args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap();
+    assert_eq!(launch_no_gs.spec.args[sep2 + 1], "/usr/bin/mangohud");
+    assert_eq!(
+        &launch_no_gs.spec.args[sep2 + 2..],
+        &[fx.root.join("games/x/run.sh").as_str(), "--flag"]
+    );
+}
+
+#[test]
+fn sandbox_private_xdg_runtime_dir_excludes_sabled_sock() {
+    let mut fx = Fixture::new();
+    let xdg = fx.root.join("xdg");
+    std::fs::create_dir_all(xdg.join("pulse")).unwrap();
+    std::fs::write(xdg.join("sabled.sock"), "").unwrap();
+    std::fs::write(xdg.join("wayland-0"), "").unwrap();
+    std::fs::write(xdg.join("wayland-0.lock"), "").unwrap();
+    std::fs::write(xdg.join("pipewire-0"), "").unwrap();
+    std::fs::write(xdg.join("pulse/native"), "").unwrap();
+
+    fx.host.insert("XDG_RUNTIME_DIR".into(), xdg.to_string());
+    fx.host.insert(
+        "DBUS_SESSION_BUS_ADDRESS".into(),
+        "unix:path=/tmp/dbus".into(),
+    );
+    fx.tools = Tools {
+        bwrap: Some("/usr/bin/bwrap".into()),
+        mangohud: Some("/usr/bin/mangohud".into()),
+        ..Tools::default()
+    };
+
+    let (game, mut target) = fx.game(RunnerKind::LinuxNative);
+    target.executable = "run.sh".into();
+    target.args.clear();
+    let patch = ConfigPatch {
+        mangohud: Some(MangoHudSpec {
+            enabled: true,
+            ..MangoHudSpec::default()
+        }),
+        sandbox: Some(SandboxSpec {
+            enabled: true,
+            ..SandboxSpec::default()
+        }),
+        ..ConfigPatch::default()
+    };
+    let cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&patch),
+        None,
+    );
+    let launch = prepare(&game, &target, cfg, &fx.ctx(None, None), None, None).unwrap();
+    let args = &launch.spec.args;
+
+    assert!(args.windows(2).any(|w| w == ["--dir", xdg.as_str()]));
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--chmod", "0700", xdg.as_str()])
+    );
+    assert!(args.windows(3).any(|w| w
+        == [
+            "--bind-try",
+            xdg.join("wayland-0").as_str(),
+            xdg.join("wayland-0").as_str()
+        ]));
+    assert!(args.windows(3).any(|w| {
+        w == [
+            "--bind-try",
+            xdg.join("wayland-0.lock").as_str(),
+            xdg.join("wayland-0.lock").as_str(),
+        ]
+    }));
+    assert!(args.windows(3).any(|w| w
+        == [
+            "--bind-try",
+            xdg.join("pipewire-0").as_str(),
+            xdg.join("pipewire-0").as_str()
+        ]));
+    assert!(args.windows(3).any(|w| {
+        w == [
+            "--bind-try",
+            xdg.join("pulse/native").as_str(),
+            xdg.join("pulse/native").as_str(),
+        ]
+    }));
+
+    let mh_conf = fx.session.join("MangoHud.conf");
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--ro-bind", mh_conf.as_str(), mh_conf.as_str()])
+    );
+
+    // The host XDG_RUNTIME_DIR itself and sabled.sock must never be bound into the sandbox.
+    assert!(!args.iter().any(|a| a.contains("sabled.sock")));
+    assert!(!args.windows(3).any(|w| matches!(
+        w[0].as_str(),
+        "--bind" | "--ro-bind" | "--bind-try" | "--ro-bind-try"
+    ) && w[1] == xdg.as_str()));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"])
+    );
+    assert_eq!(launch.spec.env.get("DBUS_SESSION_BUS_ADDRESS"), None);
+    for (var, sub) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_STATE_HOME", ".local/state"),
+    ] {
+        let expected = fx.home.join(sub);
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--setenv", var, expected.as_str()])
+        );
+    }
+}
+
+#[test]
+fn sandbox_wine_mounts_prefix_and_wine_tmp_socket_dir() {
+    let mut fx = Fixture::new();
+    fx.tools.bwrap = Some("/usr/bin/bwrap".into());
+    let (game, target) = fx.game(RunnerKind::Wine);
+    let patch = ConfigPatch {
+        sandbox: Some(SandboxSpec {
+            enabled: true,
+            ..SandboxSpec::default()
+        }),
+        ..ConfigPatch::default()
+    };
+    let cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&patch),
+        None,
+    );
+    let ctx = fx.ctx(None, None);
+    let plan = plan_prefix(&game, &cfg, &ctx).unwrap().unwrap();
+    let launch = prepare(&game, &target, cfg, &ctx, Some(&plan), None).unwrap();
+
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let wine_root = format!("/tmp/.wine-{uid}");
+    let meta = std::fs::metadata(&plan.prefix).unwrap();
+    let server_dir = format!("{wine_root}/server-{:x}-{:x}", meta.dev(), meta.ino());
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--dir", wine_root.as_str()])
+    );
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--chmod", "0700", wine_root.as_str()])
+    );
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--bind", server_dir.as_str(), server_dir.as_str()])
+    );
+    assert!(
+        !launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--bind", wine_root.as_str(), wine_root.as_str()])
+    );
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--bind", plan.prefix.as_str(), plan.prefix.as_str()])
+    );
+}
+
+#[test]
+fn sandbox_compatibility_rejects_and_falls_back_appropriately() {
+    let basic = SandboxSpec {
+        enabled: true,
+        ..SandboxSpec::default()
+    };
+    let net_iso = SandboxSpec {
+        enabled: true,
+        isolate_network: true,
+        ..SandboxSpec::default()
+    };
+
+    for (runner, program) in [
+        (RunnerKind::Flatpak, "flatpak"),
+        (RunnerKind::Steam, "/usr/bin/steam"),
+        (RunnerKind::ProtonUmu, "/opt/umu/umu-run"),
+        (RunnerKind::Emulator("dolphin".into()), "flatpak"),
+    ] {
+        assert!(matches!(
+            sandbox::check_compatibility(&runner, program, &basic, ConfigSource::Game),
+            Err(SableError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            sandbox::check_compatibility(&runner, program, &net_iso, ConfigSource::Global),
+            Err(SableError::Unsupported { .. })
+        ));
+    }
+
+    assert_eq!(
+        sandbox::check_compatibility(
+            &RunnerKind::ProtonUmu,
+            "umu-run",
+            &basic,
+            ConfigSource::Global
+        )
+        .unwrap(),
+        SandboxMode::HomeOnly
+    );
+    assert_eq!(
+        sandbox::check_compatibility(
+            &RunnerKind::ProtonUmu,
+            "umu-run",
+            &SandboxSpec {
+                enabled: true,
+                isolate_home: false,
+                ..SandboxSpec::default()
+            },
+            ConfigSource::Runner
+        )
+        .unwrap(),
+        SandboxMode::Bypass
+    );
+    assert_eq!(
+        sandbox::check_compatibility(
+            &RunnerKind::Flatpak,
+            "flatpak",
+            &basic,
+            ConfigSource::Global
+        )
+        .unwrap(),
+        SandboxMode::Bypass
+    );
+    assert_eq!(
+        sandbox::check_compatibility(&RunnerKind::Steam, "steam", &basic, ConfigSource::Global)
+            .unwrap(),
+        SandboxMode::Bypass
+    );
+    assert_eq!(
+        sandbox::check_compatibility(
+            &RunnerKind::Emulator("dolphin".into()),
+            "/usr/bin/dolphin-emu",
+            &basic,
+            ConfigSource::Game
+        )
+        .unwrap(),
+        SandboxMode::Bwrap
+    );
+}
+
+#[test]
+fn real_bwrap_isolates_home_and_hides_host_secrets() {
+    let Some(bwrap) = sable_wine::which("bwrap") else {
+        return;
+    };
+    if sandbox::probe_bwrap(&bwrap).is_err() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+    let host_home = root.join("host_home");
+    let sandbox_home = root.join("sandbox_home");
+    let game_dir = root.join("game");
+    let xdg_dir = root.join("xdg");
+    std::fs::create_dir_all(&host_home).unwrap();
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::create_dir_all(&xdg_dir).unwrap();
+    std::fs::write(host_home.join("secret.txt"), "top-secret").unwrap();
+    std::fs::write(xdg_dir.join("sabled.sock"), "daemon-sock").unwrap();
+
+    let host_env = BTreeMap::from([
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("XDG_RUNTIME_DIR".into(), xdg_dir.to_string()),
+    ]);
+    let mut base = ResolvedLaunchSpec::new("/bin/sh", &game_dir)
+        .arg("-c")
+        .arg("test ! -e \"$HOME/secret.txt\" && test ! -e \"$XDG_RUNTIME_DIR/sabled.sock\" && touch \"$HOME/sandbox_ok\"");
+    base.set_env("PATH", "/usr/bin:/bin");
+    base.set_env("XDG_RUNTIME_DIR", xdg_dir.as_str());
+
+    let sandbox = SandboxSpec {
+        enabled: true,
+        isolate_home: true,
+        isolate_network: true,
+        ..SandboxSpec::default()
+    };
+    let ctx = SandboxMountContext {
+        host_home: &host_home,
+        sandbox_home: Some(&sandbox_home),
+        host_env: &host_env,
+        install_dir: Some(&game_dir),
+        working_dir: &game_dir,
+        executable: Utf8Path::new("/bin/sh"),
+        prefix: None,
+        runtime_dir: None,
+        save_paths: &[],
+        mangohud_conf: None,
+        ntsync: false,
+        reaper: None,
+    };
+
+    let wrapped = sandbox::wrap_with_bwrap(&bwrap, base, &sandbox, &ctx).unwrap();
+    let mut cmd = std::process::Command::new(&wrapped.program);
+    cmd.args(&wrapped.args).env_clear();
+    for (k, v) in &wrapped.env {
+        if let Some(val) = v {
+            cmd.env(k, val);
+        }
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "bwrap exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(sandbox_home.join("sandbox_ok").exists());
+    assert!(!host_home.join("sandbox_ok").exists());
+}
+
+#[test]
+fn sandbox_read_only_game_dir_and_save_paths_and_missing_bwrap() {
+    let mut fx = Fixture::new();
+    std::fs::create_dir_all(fx.root.join("games/x/saves")).unwrap();
+    let (game, mut target) = fx.game(RunnerKind::LinuxNative);
+    target.executable = "run.sh".into();
+    target.args.clear();
+
+    let patch = ConfigPatch {
+        sandbox: Some(SandboxSpec {
+            enabled: true,
+            read_only_game_dir: true,
+            isolate_network: true,
+            ..SandboxSpec::default()
+        }),
+        save_paths: Some(vec!["$GAMEDIR/saves".into()]),
+        ..ConfigPatch::default()
+    };
+    let cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&patch),
+        None,
+    );
+
+    // Missing bwrap surfaces as RuntimeMissing.
+    let err = prepare(&game, &target, cfg.clone(), &fx.ctx(None, None), None, None).unwrap_err();
+    assert_eq!(
+        err,
+        SableError::RuntimeMissing {
+            runtime: "bwrap (bubblewrap)".into()
+        }
+    );
+
+    fx.tools.bwrap = Some("/usr/bin/bwrap".into());
+    let launch = prepare(&game, &target, cfg, &fx.ctx(None, None), None, None).unwrap();
+    let game_dir = fx.root.join("games/x");
+    let saves_dir = game_dir.join("saves");
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", game_dir.as_str(), game_dir.as_str()])
+    );
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--bind", saves_dir.as_str(), saves_dir.as_str()])
+    );
+    assert!(launch.spec.args.contains(&"--unshare-net".to_string()));
+}
+
+#[test]
+fn sandbox_proton_global_falls_back_to_default_sandbox_home() {
+    let fx = Fixture::new();
+    let (game, target) = fx.game(RunnerKind::ProtonUmu);
+    let global = ConfigPatch {
+        sandbox: Some(SandboxSpec {
+            enabled: true,
+            ..SandboxSpec::default()
+        }),
+        ..ConfigPatch::default()
+    };
+    let cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        Some(&global),
+        None,
+        None,
+        None,
+    );
+    let umu = fx.root.join("umu/umu-run");
+    let ctx = fx.ctx(Some(&umu), None);
+    let plan = plan_prefix(&game, &cfg, &ctx).unwrap().unwrap();
+    let launch = prepare(&game, &target, cfg, &ctx, Some(&plan), None).unwrap();
+
+    let expected_home = fx.data.join("sandboxes/x-game");
+    assert_eq!(launch.spec.program, umu.as_str());
+    assert_eq!(
+        launch.spec.env["HOME"].as_deref(),
+        Some(expected_home.as_str())
+    );
+    assert_eq!(
+        launch.spec.env["UMU_FOLDERS_PATH"].as_deref(),
+        Some(fx.data.join("umu").as_str())
+    );
+}
+
+#[test]
+fn doctor_reports_bwrap_check() {
+    let checks = sable_runners::doctor::checks(&[], None, &Ok(Vec::new()));
+    let bwrap = checks.iter().find(|c| c.id == "bwrap").unwrap();
+    assert_eq!(bwrap.title, "Bubblewrap sandbox");
+}
+
+#[test]
+fn sandbox_normalize_and_symlink_safe_save_paths() {
+    assert_eq!(
+        sandbox::normalize_path(Utf8Path::new("/a/b/../c/./d")),
+        "/a/c/d"
+    );
+    assert_eq!(sandbox::normalize_path(Utf8Path::new("/../usr")), "/usr");
+    assert_eq!(sandbox::normalize_path(Utf8Path::new("../a/../b")), "../b");
+
+    let fx = Fixture::new();
+    let game_dir = fx.root.join("games/x");
+    let sandbox_home = fx.root.join("sandbox");
+    let secret_dir = fx.root.join("secret");
+    std::fs::create_dir_all(&sandbox_home).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, game_dir.join("sym_saves")).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, sandbox_home.join("sym_home_saves")).unwrap();
+
+    assert!(sandbox::is_safe_under_roots(
+        &game_dir.join("new_saves/slot1"),
+        &[&game_dir, &sandbox_home]
+    ));
+    assert!(!sandbox::is_safe_under_roots(
+        &game_dir.join("sym_saves"),
+        &[&game_dir, &sandbox_home]
+    ));
+    assert!(!sandbox::is_safe_under_roots(
+        &game_dir.join("sym_saves/nested"),
+        &[&game_dir, &sandbox_home]
+    ));
+    assert!(!sandbox::is_safe_under_roots(
+        &game_dir.join("../../secret"),
+        &[&game_dir, &sandbox_home]
+    ));
+
+    let save_paths = vec![
+        "$GAMEDIR/new_saves".to_string(),
+        "$GAMEDIR/missing.sav".to_string(),
+        "$GAMEDIR".to_string(),
+        "$GAMEDIR/sym_saves".to_string(),
+        "$GAMEDIR/../../secret".to_string(),
+        "$HOME/sym_home_saves".to_string(),
+    ];
+    let spec = ResolvedLaunchSpec::new(game_dir.join("run.sh").as_str(), &game_dir);
+    let sandbox_cfg = SandboxSpec {
+        enabled: true,
+        isolate_home: true,
+        read_only_game_dir: true,
+        ..SandboxSpec::default()
+    };
+    let ctx = SandboxMountContext {
+        host_home: &fx.home,
+        sandbox_home: Some(&sandbox_home),
+        host_env: &fx.host,
+        install_dir: Some(&game_dir),
+        working_dir: &game_dir,
+        executable: &game_dir.join("run.sh"),
+        prefix: None,
+        runtime_dir: None,
+        save_paths: &save_paths,
+        mangohud_conf: None,
+        ntsync: false,
+        reaper: None,
+    };
+    let wrapped =
+        sandbox::wrap_with_bwrap(Utf8Path::new("/usr/bin/bwrap"), spec, &sandbox_cfg, &ctx)
+            .unwrap();
+
+    let created_saves = game_dir.join("new_saves");
+    assert!(created_saves.is_dir());
+    assert!(!game_dir.join("missing.sav").exists());
+    assert!(
+        wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--bind", created_saves.as_str(), created_saves.as_str()])
+    );
+    assert!(
+        !wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--bind", game_dir.as_str(), game_dir.as_str()])
+    );
+    assert!(
+        !wrapped.args.iter().any(|a| a.contains("sym_saves")
+            || a.contains("sym_home_saves")
+            || a.contains("secret"))
+    );
+}
+
+#[test]
+fn sandbox_isolate_home_protects_against_home_and_ancestors() {
+    let fx = Fixture::new();
+    let sandbox_home = fx.root.join("sandbox");
+    let sandbox_cfg = SandboxSpec {
+        enabled: true,
+        isolate_home: true,
+        ..SandboxSpec::default()
+    };
+
+    // install_dir == host_home or ancestor is rejected.
+    for bad_install in [fx.home.clone(), fx.root.clone()] {
+        let spec = ResolvedLaunchSpec::new(fx.home.join("game.sh").as_str(), &fx.home);
+        let ctx = SandboxMountContext {
+            host_home: &fx.home,
+            sandbox_home: Some(&sandbox_home),
+            host_env: &fx.host,
+            install_dir: Some(&bad_install),
+            working_dir: &fx.home,
+            executable: &fx.home.join("game.sh"),
+            prefix: None,
+            runtime_dir: None,
+            save_paths: &[],
+            mangohud_conf: None,
+            ntsync: false,
+            reaper: None,
+        };
+        assert!(matches!(
+            sandbox::wrap_with_bwrap(Utf8Path::new("/usr/bin/bwrap"), spec, &sandbox_cfg, &ctx),
+            Err(SableError::InvalidInput { .. })
+        ));
+    }
+
+    // working_dir == host_home and exe directly in host_home: only exe file is ro-bound, chdir is host_home.
+    let home_exe = fx.home.join("direct.sh");
+    std::fs::write(&home_exe, "#!/bin/sh\n").unwrap();
+    let spec = ResolvedLaunchSpec::new(home_exe.as_str(), &fx.root);
+    let ctx = SandboxMountContext {
+        host_home: &fx.home,
+        sandbox_home: Some(&sandbox_home),
+        host_env: &fx.host,
+        install_dir: None,
+        working_dir: &fx.root,
+        executable: &home_exe,
+        prefix: None,
+        runtime_dir: None,
+        save_paths: &[],
+        mangohud_conf: None,
+        ntsync: false,
+        reaper: None,
+    };
+    let wrapped =
+        sandbox::wrap_with_bwrap(Utf8Path::new("/usr/bin/bwrap"), spec, &sandbox_cfg, &ctx)
+            .unwrap();
+    assert!(
+        !wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--bind", fx.root.as_str(), fx.root.as_str()])
+    );
+    assert!(
+        !wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", fx.home.as_str(), fx.home.as_str()])
+    );
+    assert!(
+        wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", home_exe.as_str(), home_exe.as_str()])
+    );
+    assert!(
+        wrapped
+            .args
+            .windows(2)
+            .any(|w| w == ["--chdir", fx.home.as_str()])
+    );
+}
+
+#[test]
+fn real_bwrap_xauthority_not_shadowed_and_save_symlink_rejected() {
+    let Some(bwrap) = sable_wine::which("bwrap") else {
+        return;
+    };
+    if sandbox::probe_bwrap(&bwrap).is_err() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+    let host_home = root.join("host_home");
+    let sandbox_home = root.join("sandbox_home");
+    let game_dir = root.join("game");
+    let xdg_dir = root.join("xdg");
+    let escape_dir = root.join("escape_target");
+    std::fs::create_dir_all(&host_home).unwrap();
+    std::fs::create_dir_all(&game_dir).unwrap();
+    std::fs::create_dir_all(&xdg_dir).unwrap();
+    std::fs::create_dir_all(&escape_dir).unwrap();
+    std::fs::write(host_home.join(".Xauthority"), "xauth-cookie-ok").unwrap();
+    std::fs::write(escape_dir.join("pwned.txt"), "host-secret").unwrap();
+    std::os::unix::fs::symlink(&escape_dir, game_dir.join("sym_saves")).unwrap();
+
+    let host_env = BTreeMap::from([
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("DISPLAY".into(), ":0".into()),
+        ("XDG_RUNTIME_DIR".into(), xdg_dir.to_string()),
+    ]);
+    let save_paths = vec!["$GAMEDIR/sym_saves".to_string()];
+    let mut base = ResolvedLaunchSpec::new("/bin/sh", &game_dir)
+        .arg("-c")
+        .arg(format!(
+            "test \"$(cat \"$XAUTHORITY\")\" = 'xauth-cookie-ok' && test ! -e '{}/pwned.txt'",
+            game_dir.join("sym_saves")
+        ));
+    base.set_env("PATH", "/usr/bin:/bin");
+    base.set_env("DISPLAY", ":0");
+    base.set_env("XDG_RUNTIME_DIR", xdg_dir.as_str());
+
+    let sandbox = SandboxSpec {
+        enabled: true,
+        isolate_home: true,
+        isolate_network: true,
+        read_only_game_dir: true,
+        ..SandboxSpec::default()
+    };
+    let ctx = SandboxMountContext {
+        host_home: &host_home,
+        sandbox_home: Some(&sandbox_home),
+        host_env: &host_env,
+        install_dir: Some(&game_dir),
+        working_dir: &game_dir,
+        executable: Utf8Path::new("/bin/sh"),
+        prefix: None,
+        runtime_dir: None,
+        save_paths: &save_paths,
+        mangohud_conf: None,
+        ntsync: false,
+        reaper: None,
+    };
+
+    let wrapped = sandbox::wrap_with_bwrap(&bwrap, base, &sandbox, &ctx).unwrap();
+    let expected_xauth = xdg_dir.join("sable-xauth");
+    assert!(
+        wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--setenv", "XAUTHORITY", expected_xauth.as_str()])
+    );
+
+    let mut cmd = std::process::Command::new(&wrapped.program);
+    cmd.args(&wrapped.args).env_clear();
+    for (k, v) in &wrapped.env {
+        if let Some(val) = v {
+            cmd.env(k, val);
+        }
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "bwrap exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn sandbox_mounts_opt_non_usr_programs_and_appimages() {
+    let fx = Fixture::new();
+    let sandbox_home = fx.root.join("sandbox");
+    let custom_bin_dir = fx.root.join("custom/bin");
+    let target_dir = fx.root.join("target_store");
+    std::fs::create_dir_all(&custom_bin_dir).unwrap();
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let real_bin = target_dir.join("emu.AppImage");
+    std::fs::write(&real_bin, "").unwrap();
+    let link_bin = custom_bin_dir.join("my-emu");
+    std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+
+    let spec = ResolvedLaunchSpec::new(link_bin.as_str(), fx.root.join("games/x"));
+    let sandbox_cfg = SandboxSpec {
+        enabled: true,
+        isolate_home: true,
+        ..SandboxSpec::default()
+    };
+    let ctx = SandboxMountContext {
+        host_home: &fx.home,
+        sandbox_home: Some(&sandbox_home),
+        host_env: &fx.host,
+        install_dir: Some(&fx.root.join("games/x")),
+        working_dir: &fx.root.join("games/x"),
+        executable: &fx.root.join("games/x/run.sh"),
+        prefix: None,
+        runtime_dir: None,
+        save_paths: &[],
+        mangohud_conf: None,
+        ntsync: false,
+        reaper: None,
+    };
+    let wrapped =
+        sandbox::wrap_with_bwrap(Utf8Path::new("/usr/bin/bwrap"), spec, &sandbox_cfg, &ctx)
+            .unwrap();
+    assert!(
+        wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--ro-bind-try", "/opt", "/opt"])
+    );
+    assert!(
+        wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", link_bin.as_str(), link_bin.as_str()])
+    );
+    assert!(
+        wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", real_bin.as_str(), real_bin.as_str()])
+    );
+    assert!(
+        wrapped
+            .args
+            .windows(3)
+            .any(|w| w == ["--setenv", "APPIMAGE_EXTRACT_AND_RUN", "1"])
+    );
+}
+
+#[test]
+fn resolve_sandbox_home_global_isolation_and_prepare_tool_sandboxing() {
+    let mut fx = Fixture::new();
+    fx.tools.bwrap = Some("/usr/bin/bwrap".into());
+    let global_sb_home = fx.root.join("global_sb");
+    let game_sb_home = fx.root.join("game_sb");
+
+    // Global sandbox_home appends slug; game-level uses exact path; None uses default.
+    let global_cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        Some(&ConfigPatch {
+            sandbox_home: Some(global_sb_home.clone()),
+            ..ConfigPatch::default()
+        }),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        resolve_sandbox_home(&global_cfg, &fx.data, "my-game"),
+        global_sb_home.join("my-game")
+    );
+    let game_cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        Some(&ConfigPatch {
+            sandbox_home: Some(global_sb_home.clone()),
+            ..ConfigPatch::default()
+        }),
+        None,
+        Some(&ConfigPatch {
+            sandbox_home: Some(game_sb_home.clone()),
+            ..ConfigPatch::default()
+        }),
+        None,
+    );
+    assert_eq!(
+        resolve_sandbox_home(&game_cfg, &fx.data, "my-game"),
+        game_sb_home
+    );
+    let default_cfg = resolve_config(&ConfigPatch::builtin_defaults(), None, None, None, None);
+    assert_eq!(
+        resolve_sandbox_home(&default_cfg, &fx.data, "my-game"),
+        fx.data.join("sandboxes/my-game")
+    );
+
+    // Global sandbox_home must NOT redirect HOME for non-sandboxed or Bypass games.
+    let (mut native, mut native_target) = fx.game(RunnerKind::LinuxNative);
+    native.runner_kind = RunnerKind::LinuxNative;
+    native_target.executable = "run.sh".into();
+    let native_launch = prepare(
+        &native,
+        &native_target,
+        global_cfg.clone(),
+        &fx.ctx(None, None),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!native_launch.spec.env.contains_key("HOME"));
+
+    let (flatpak_game, mut flat_target) = fx.game(RunnerKind::Flatpak);
+    flat_target.executable = "com.example.App".into();
+    let global_sb_and_home = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        Some(&ConfigPatch {
+            sandbox: Some(SandboxSpec {
+                enabled: true,
+                ..SandboxSpec::default()
+            }),
+            sandbox_home: Some(global_sb_home.clone()),
+            ..ConfigPatch::default()
+        }),
+        None,
+        None,
+        None,
+    );
+    let flat_launch = prepare(
+        &flatpak_game,
+        &flat_target,
+        global_sb_and_home.clone(),
+        &fx.ctx(None, None),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!flat_launch.spec.env.contains_key("HOME"));
+
+    // prepare_tool under Wine with sandbox enabled wraps with bwrap (and errors when bwrap missing).
+    let (wine_game, _) = fx.game(RunnerKind::Wine);
+    let wine_plan = plan_prefix(&wine_game, &global_sb_and_home, &fx.ctx(None, None))
+        .unwrap()
+        .unwrap();
+    let tool_launch = prepare_tool(
+        &wine_game,
+        &WineTool::Winecfg,
+        global_sb_and_home.clone(),
+        &fx.ctx(None, None),
+        &wine_plan,
+        PrefixVerb::RunInPrefix,
+    )
+    .unwrap();
+    assert_eq!(tool_launch.spec.program, "/usr/bin/bwrap");
+    assert!(tool_launch.spec.args.windows(3).any(|w| w
+        == [
+            "--bind",
+            global_sb_home.join("x-game").as_str(),
+            fx.home.as_str()
+        ]));
+
+    fx.tools.bwrap = None;
+    assert!(matches!(
+        prepare_tool(
+            &wine_game,
+            &WineTool::Regedit,
+            global_sb_and_home.clone(),
+            &fx.ctx(None, None),
+            &wine_plan,
+            PrefixVerb::RunInPrefix,
+        ),
+        Err(SableError::RuntimeMissing { .. })
+    ));
+
+    // prepare_tool under ProtonUmu with inherited global sandbox sets HomeOnly HOME + UMU_FOLDERS_PATH.
+    let (proton_game, _) = fx.game(RunnerKind::ProtonUmu);
+    let umu = fx.root.join("umu/umu-run");
+    let proton_ctx = fx.ctx(Some(&umu), None);
+    let proton_plan = plan_prefix(&proton_game, &global_sb_and_home, &proton_ctx)
+        .unwrap()
+        .unwrap();
+    let proton_tool = prepare_tool(
+        &proton_game,
+        &WineTool::Console,
+        global_sb_and_home,
+        &proton_ctx,
+        &proton_plan,
+        PrefixVerb::RunInPrefix,
+    )
+    .unwrap();
+    assert_eq!(proton_tool.spec.program, umu.as_str());
+    assert_eq!(
+        proton_tool.spec.env["HOME"].as_deref(),
+        Some(global_sb_home.join("x-game").as_str())
+    );
+    assert_eq!(
+        proton_tool.spec.env["UMU_FOLDERS_PATH"].as_deref(),
+        Some(fx.data.join("umu").as_str())
+    );
+}
+
+#[test]
+fn sandbox_hardening_x11_home_order_nested_mounts_reaper_and_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+    let host_home = root.join("host_home");
+    let sandbox_home = root.join("sandbox_home");
+    let xdg_inside_home = host_home.join(".run");
+    let xauth = host_home.join(".Xauthority");
+    let pulse_cookie = host_home.join(".config/pulse/cookie");
+    let install_dir = root.join("game");
+    let nested_prefix = install_dir.join("prefix");
+    let reaper = root.join("bin/sable-shim");
+    std::fs::create_dir_all(&xdg_inside_home).unwrap();
+    std::fs::create_dir_all(pulse_cookie.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&nested_prefix).unwrap();
+    std::fs::create_dir_all(reaper.parent().unwrap()).unwrap();
+    std::fs::write(&xauth, b"cookie").unwrap();
+    std::fs::write(&pulse_cookie, b"pulse").unwrap();
+    std::fs::write(&reaper, b"shim").unwrap();
+
+    let host_env = BTreeMap::from([
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("DISPLAY".into(), ":2.0".into()),
+        ("XDG_RUNTIME_DIR".into(), xdg_inside_home.to_string()),
+        ("XAUTHORITY".into(), xauth.to_string()),
+        ("PULSE_COOKIE".into(), pulse_cookie.to_string()),
+    ]);
+    let mut base = ResolvedLaunchSpec::new("/bin/true", &install_dir);
+    base.set_env("DISPLAY", ":2.0");
+    base.set_env("XDG_RUNTIME_DIR", xdg_inside_home.as_str());
+    base.set_env("XAUTHORITY", xauth.as_str());
+    base.set_env("PULSE_COOKIE", pulse_cookie.as_str());
+
+    let sb = SandboxSpec {
+        enabled: true,
+        isolate_home: true,
+        read_only_game_dir: true,
+        extra_rw_binds: vec![
+            Utf8PathBuf::from("/proc"),
+            Utf8PathBuf::from("/tmp"),
+            nested_prefix.clone(),
+        ],
+        ..SandboxSpec::default()
+    };
+    let wrapped = sandbox::wrap_with_bwrap(
+        Utf8Path::new("/usr/bin/bwrap"),
+        base.clone(),
+        &sb,
+        &SandboxMountContext {
+            host_home: &host_home,
+            sandbox_home: Some(&sandbox_home),
+            host_env: &host_env,
+            install_dir: Some(&install_dir),
+            working_dir: &install_dir,
+            executable: Utf8Path::new("/bin/true"),
+            prefix: Some(&nested_prefix),
+            runtime_dir: None,
+            save_paths: &[],
+            mangohud_conf: None,
+            ntsync: false,
+            reaper: Some(&reaper),
+        },
+    )
+    .unwrap();
+
+    let args = &wrapped.args;
+    let find_seq = |needle: &[&str]| args.windows(needle.len()).position(|w| w == needle);
+
+    // X11 binds only the active display socket read-only inside an empty /tmp/.X11-unix dir.
+    assert!(find_seq(&["--dir", "/tmp/.X11-unix"]).is_some());
+    assert!(find_seq(&["--ro-bind-try", "/tmp/.X11-unix/X2", "/tmp/.X11-unix/X2"]).is_some());
+    assert!(find_seq(&["--bind", "/tmp/.X11-unix", "/tmp/.X11-unix"]).is_none());
+    assert!(find_seq(&["--ro-bind", "/tmp/.X11-unix", "/tmp/.X11-unix"]).is_none());
+
+    // Isolated home is mounted BEFORE XDG_RUNTIME_DIR (using --tmpfs inside $HOME), XAUTHORITY, and PULSE_COOKIE.
+    let xauth_dst = format!("{xdg_inside_home}/sable-xauth");
+    let pulse_dst = format!("{xdg_inside_home}/sable-pulse-cookie");
+    let home_pos = find_seq(&["--bind", sandbox_home.as_str(), host_home.as_str()]).unwrap();
+    let xdg_pos = find_seq(&["--tmpfs", xdg_inside_home.as_str()]).unwrap();
+    let xauth_pos = find_seq(&["--ro-bind-try", xauth.as_str(), xauth_dst.as_str()]).unwrap();
+    let pulse_pos =
+        find_seq(&["--ro-bind-try", pulse_cookie.as_str(), pulse_dst.as_str()]).unwrap();
+    assert!(home_pos < xdg_pos);
+    assert!(xdg_pos < xauth_pos);
+    assert!(xdg_pos < pulse_pos);
+    assert!(find_seq(&["--setenv", "XAUTHORITY", xauth_dst.as_str()]).is_some());
+    assert!(find_seq(&["--setenv", "PULSE_COOKIE", pulse_dst.as_str()]).is_some());
+
+    // Shallowest-to-deepest mount order: RO install_dir comes before nested RW prefix.
+    let ro_game_pos = find_seq(&["--ro-bind", install_dir.as_str(), install_dir.as_str()]).unwrap();
+    let rw_prefix_pos =
+        find_seq(&["--bind", nested_prefix.as_str(), nested_prefix.as_str()]).unwrap();
+    assert!(ro_game_pos < rw_prefix_pos);
+
+    // Virtual/tmp roots are never bind-mounted from extra_rw_binds.
+    assert!(find_seq(&["--bind", "/proc", "/proc"]).is_none());
+    assert!(find_seq(&["--bind", "/tmp", "/tmp"]).is_none());
+
+    // In-sandbox reaper is RO-bound and wraps the inner command after `--`.
+    assert!(find_seq(&["--ro-bind", reaper.as_str(), reaper.as_str()]).is_some());
+    let sep = args.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        &args[sep + 1..sep + 5],
+        &[reaper.as_str(), "--reap", "--", "/bin/true"]
+    );
+
+    // Unconditional rejection of install_dir == "/" and relative extra binds.
+    let root_err = sandbox::wrap_with_bwrap(
+        Utf8Path::new("/usr/bin/bwrap"),
+        base.clone(),
+        &SandboxSpec {
+            enabled: true,
+            ..SandboxSpec::default()
+        },
+        &SandboxMountContext {
+            host_home: &host_home,
+            sandbox_home: Some(&sandbox_home),
+            host_env: &host_env,
+            install_dir: Some(Utf8Path::new("/")),
+            working_dir: &install_dir,
+            executable: Utf8Path::new("/bin/true"),
+            prefix: None,
+            runtime_dir: None,
+            save_paths: &[],
+            mangohud_conf: None,
+            ntsync: false,
+            reaper: None,
+        },
+    );
+    assert!(matches!(root_err, Err(SableError::InvalidInput { .. })));
+
+    let rel_err = sandbox::wrap_with_bwrap(
+        Utf8Path::new("/usr/bin/bwrap"),
+        base,
+        &SandboxSpec {
+            enabled: true,
+            extra_rw_binds: vec![Utf8PathBuf::from("relative/path")],
+            ..SandboxSpec::default()
+        },
+        &SandboxMountContext {
+            host_home: &host_home,
+            sandbox_home: Some(&sandbox_home),
+            host_env: &host_env,
+            install_dir: Some(&install_dir),
+            working_dir: &install_dir,
+            executable: Utf8Path::new("/bin/true"),
+            prefix: None,
+            runtime_dir: None,
+            save_paths: &[],
+            mangohud_conf: None,
+            ntsync: false,
+            reaper: None,
+        },
+    );
+    assert!(matches!(rel_err, Err(SableError::InvalidInput { .. })));
 }

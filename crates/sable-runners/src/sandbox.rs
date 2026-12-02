@@ -1,0 +1,904 @@
+//! Bubblewrap (`bwrap`) sandboxing for game launches.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+use sable_core::ResolvedLaunchSpec;
+use sable_core::config::{ConfigSource, SandboxSpec};
+use sable_core::{RunnerKind, SableError};
+
+/// Effective sandboxing mode selected for a launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxMode {
+    Disabled,
+    Bwrap,
+    HomeOnly,
+    Bypass,
+}
+
+/// Host paths and environment needed to construct bubblewrap bind mounts.
+pub struct SandboxMountContext<'a> {
+    pub host_home: &'a Utf8Path,
+    pub sandbox_home: Option<&'a Utf8Path>,
+    pub host_env: &'a BTreeMap<String, String>,
+    pub install_dir: Option<&'a Utf8Path>,
+    pub working_dir: &'a Utf8Path,
+    pub executable: &'a Utf8Path,
+    pub prefix: Option<&'a Utf8Path>,
+    pub runtime_dir: Option<&'a Utf8Path>,
+    pub save_paths: &'a [String],
+    pub mangohud_conf: Option<&'a Utf8Path>,
+    pub ntsync: bool,
+    pub reaper: Option<&'a Utf8Path>,
+}
+
+/// Default isolated home directory for a game slug.
+pub fn default_sandbox_home(data_dir: &Utf8Path, slug: &str) -> Utf8PathBuf {
+    data_dir.join("sandboxes").join(slug)
+}
+
+/// Verifies that `bwrap` can create user namespaces and mount a minimal root.
+pub fn probe_bwrap(bin: &Utf8Path) -> Result<(), String> {
+    let true_bin = if Utf8Path::new("/bin/true").exists() {
+        "/bin/true"
+    } else {
+        "/usr/bin/true"
+    };
+    let output = std::process::Command::new(bin.as_str())
+        .args([
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-pid",
+            "--unshare-uts",
+            "--unshare-net",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/run",
+            "--dir",
+            "/run/sable-probe",
+            "--chmod",
+            "0700",
+            "/run/sable-probe",
+            "--",
+            true_bin,
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot execute {bin}: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let summary: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if summary.is_empty() {
+        Err(format!("bwrap exited with {}", output.status))
+    } else {
+        Err(summary.join("; "))
+    }
+}
+
+/// Checks whether a runner can be wrapped with bubblewrap and selects the sandbox mode.
+pub fn check_compatibility(
+    runner: &RunnerKind,
+    program: &str,
+    spec: &SandboxSpec,
+    source: ConfigSource,
+) -> Result<SandboxMode, SableError> {
+    if !spec.enabled {
+        return Ok(SandboxMode::Disabled);
+    }
+    let is_flatpak = program == "flatpak" || Utf8Path::new(program).file_name() == Some("flatpak");
+    match runner {
+        RunnerKind::LinuxNative | RunnerKind::Wine => Ok(SandboxMode::Bwrap),
+        RunnerKind::Emulator(_) if !is_flatpak => Ok(SandboxMode::Bwrap),
+        RunnerKind::Steam => {
+            if source >= ConfigSource::Game || spec.isolate_network {
+                return Err(SableError::Unsupported {
+                    message: "bubblewrap sandboxing is not supported for Steam games because Steam delegates launches to the host Steam client".into(),
+                });
+            }
+            tracing::warn!(
+                runner = %runner,
+                "bubblewrap cannot wrap Steam client launches; bypassing sandbox"
+            );
+            Ok(SandboxMode::Bypass)
+        }
+        RunnerKind::Flatpak | RunnerKind::Emulator(_) => {
+            if source >= ConfigSource::Game || spec.isolate_network {
+                return Err(SableError::Unsupported {
+                    message: "bubblewrap sandboxing is not supported for Flatpak runners because Flatpak already uses its own bubblewrap namespace".into(),
+                });
+            }
+            tracing::warn!(
+                runner = %runner,
+                "bubblewrap cannot wrap Flatpak's internal bubblewrap sandbox; bypassing sandbox"
+            );
+            Ok(SandboxMode::Bypass)
+        }
+        RunnerKind::ProtonUmu => {
+            if source >= ConfigSource::Game || spec.isolate_network {
+                return Err(SableError::Unsupported {
+                    message: "bubblewrap sandboxing is not supported for Proton (umu-run) because pressure-vessel already creates an internal bubblewrap namespace".into(),
+                });
+            }
+            if spec.isolate_home {
+                tracing::warn!(
+                    runner = %runner,
+                    "bubblewrap cannot wrap Proton pressure-vessel; falling back to isolated HOME only"
+                );
+                Ok(SandboxMode::HomeOnly)
+            } else {
+                tracing::warn!(
+                    runner = %runner,
+                    "bubblewrap cannot wrap Proton pressure-vessel; bypassing sandbox"
+                );
+                Ok(SandboxMode::Bypass)
+            }
+        }
+    }
+}
+
+fn env_lookup<'a>(
+    spec_env: &'a BTreeMap<String, Option<String>>,
+    host_env: &'a BTreeMap<String, String>,
+    key: &str,
+) -> Option<&'a str> {
+    match spec_env.get(key) {
+        Some(Some(val)) => (!val.is_empty()).then_some(val.as_str()),
+        Some(None) => None,
+        None => host_env
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty()),
+    }
+}
+
+fn push_flag(args: &mut Vec<String>, flag: &str, val: impl Into<String>) {
+    args.push(flag.into());
+    args.push(val.into());
+}
+
+fn push_bind(args: &mut Vec<String>, flag: &str, src: impl Into<String>, dst: impl Into<String>) {
+    args.push(flag.into());
+    args.push(src.into());
+    args.push(dst.into());
+}
+
+fn dev_entries_with_prefix(prefix: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/dev") else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let s = name.to_str()?;
+            s.starts_with(prefix).then(|| format!("/dev/{s}"))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Resolves `.` and `..` components lexically without touching the filesystem.
+pub fn normalize_path(path: &Utf8Path) -> Utf8PathBuf {
+    let is_abs = path.is_absolute();
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Utf8Component::RootDir | Utf8Component::CurDir => {}
+            Utf8Component::ParentDir => {
+                if matches!(parts.last(), Some(&"..")) || (parts.is_empty() && !is_abs) {
+                    parts.push("..");
+                } else {
+                    parts.pop();
+                }
+            }
+            Utf8Component::Normal(s) => parts.push(s),
+            Utf8Component::Prefix(p) => parts.push(p.as_str()),
+        }
+    }
+    let mut out = Utf8PathBuf::new();
+    if is_abs {
+        out.push("/");
+    }
+    for p in parts {
+        out.push(p);
+    }
+    if out.as_str().is_empty() {
+        Utf8PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn is_system_mounted(path: &Utf8Path) -> bool {
+    let norm = normalize_path(path);
+    norm == Utf8Path::new("/")
+        || ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32"]
+            .iter()
+            .any(|root| norm.starts_with(root))
+}
+
+fn is_virtual_or_tmp_root(path: &Utf8Path) -> bool {
+    let norm = normalize_path(path);
+    matches!(
+        norm.as_str(),
+        "/" | "/tmp" | "/var/tmp" | "/run" | "/dev" | "/proc" | "/sys"
+    )
+}
+
+fn validate_abs_path(label: &str, path: &Utf8Path) -> Result<Utf8PathBuf, SableError> {
+    if path.as_str().is_empty() || !path.is_absolute() {
+        return Err(SableError::invalid(format!(
+            "{label} must be an absolute path: {path}"
+        )));
+    }
+    Ok(normalize_path(path))
+}
+
+fn parse_x11_display_num(display: &str) -> Option<&str> {
+    let rest = display.strip_prefix("unix:").unwrap_or(display);
+    let after_colon = rest.strip_prefix(':')?;
+    let num = after_colon.split_once('.').map_or(after_colon, |(n, _)| n);
+    (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then_some(num)
+}
+
+fn is_safe_under_single_root(norm_path: &Utf8Path, root: &Utf8Path) -> bool {
+    let norm_root = normalize_path(root);
+    let Ok(rel) = norm_path.strip_prefix(&norm_root) else {
+        return false;
+    };
+    let Ok(canon_root) = std::fs::canonicalize(norm_root.as_std_path()) else {
+        return false;
+    };
+    let mut cur = norm_root.clone();
+    let mut deepest_existing = norm_root;
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(cur.as_std_path()) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                deepest_existing = cur.clone();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return false,
+        }
+    }
+    let Ok(canon_ancestor) = std::fs::canonicalize(deepest_existing.as_std_path()) else {
+        return false;
+    };
+    canon_ancestor.starts_with(&canon_root)
+}
+
+/// Checks that `path` resolves strictly inside one of `roots` with no symlinks along or below the root.
+pub fn is_safe_under_roots(path: &Utf8Path, roots: &[&Utf8Path]) -> bool {
+    let norm_path = normalize_path(path);
+    roots
+        .iter()
+        .any(|root| is_safe_under_single_root(&norm_path, root))
+}
+
+fn ensure_private_dir(path: &Utf8Path, uid: u32) -> Result<(), SableError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.uid() != uid {
+                return Err(SableError::Io {
+                    message: format!("{path} is not a directory owned by uid {uid}"),
+                });
+            }
+            if meta.mode() & 0o777 != 0o700 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn expand_save_template(
+    template: &str,
+    install_dir: Option<&Utf8Path>,
+    prefix: Option<&Utf8Path>,
+    home: &Utf8Path,
+) -> Option<Utf8PathBuf> {
+    let mut out = template.replace("$HOME", home.as_str());
+    if out.contains("$GAMEDIR") {
+        out = out.replace("$GAMEDIR", install_dir?.as_str());
+    }
+    if out.contains("$PREFIX") {
+        out = out.replace("$PREFIX", prefix?.as_str());
+    }
+    let path = Utf8PathBuf::from(out);
+    path.is_absolute().then(|| normalize_path(&path))
+}
+
+fn wrapped_inner_program(spec: &ResolvedLaunchSpec) -> Option<&str> {
+    let name = Utf8Path::new(&spec.program).file_name()?;
+    if name == "gamescope" {
+        let sep = spec.args.iter().position(|a| a == "--")?;
+        spec.args.get(sep + 1).map(String::as_str)
+    } else if name == "mangohud" {
+        spec.args.first().map(String::as_str)
+    } else {
+        None
+    }
+}
+
+/// Wraps a launch specification in a `bwrap` sandbox invocation.
+pub fn wrap_with_bwrap(
+    bwrap: &Utf8Path,
+    mut spec: ResolvedLaunchSpec,
+    sandbox: &SandboxSpec,
+    ctx: &SandboxMountContext<'_>,
+) -> Result<ResolvedLaunchSpec, SableError> {
+    let norm_host_home = validate_abs_path("host_home", ctx.host_home)?;
+    let norm_sandbox_home = if sandbox.isolate_home {
+        let p = ctx.sandbox_home.ok_or_else(|| {
+            SableError::invalid("sandbox_home path is required when isolate_home is enabled")
+        })?;
+        Some(validate_abs_path("sandbox_home", p)?)
+    } else {
+        ctx.sandbox_home.map(normalize_path)
+    };
+    let norm_install_dir = ctx.install_dir.map(normalize_path);
+    let norm_working_dir = normalize_path(ctx.working_dir);
+    let norm_exe = normalize_path(ctx.executable);
+    let norm_prefix = ctx.prefix.map(normalize_path);
+    let norm_runtime_dir = ctx.runtime_dir.map(normalize_path);
+    let norm_reaper = ctx
+        .reaper
+        .map(|p| validate_abs_path("reaper", p))
+        .transpose()?;
+    let extra_ro: Vec<Utf8PathBuf> = sandbox
+        .extra_ro_binds
+        .iter()
+        .map(|p| validate_abs_path("extra_ro_binds", p))
+        .collect::<Result<_, _>>()?;
+    let extra_rw: Vec<Utf8PathBuf> = sandbox
+        .extra_rw_binds
+        .iter()
+        .map(|p| validate_abs_path("extra_rw_binds", p))
+        .collect::<Result<_, _>>()?;
+
+    if norm_install_dir.as_deref() == Some(Utf8Path::new("/")) {
+        return Err(SableError::invalid(
+            "install_dir cannot be / when sandboxing is enabled",
+        ));
+    }
+    if sandbox.isolate_home
+        && let Some(install_dir) = norm_install_dir.as_deref()
+        && norm_host_home.starts_with(install_dir)
+    {
+        return Err(SableError::invalid(
+            "cannot enable isolate_home when install_dir is the home directory or an ancestor",
+        ));
+    }
+
+    let mut args = vec![
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--unshare-pid".into(),
+        "--unshare-uts".into(),
+        "--unshare-cgroup-try".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--tmpfs".into(),
+        "/run".into(),
+        "--tmpfs".into(),
+        "/var/tmp".into(),
+        "--unsetenv".into(),
+        "DBUS_SESSION_BUS_ADDRESS".into(),
+    ];
+
+    if sandbox.isolate_network {
+        args.push("--unshare-net".into());
+    } else {
+        args.push("--share-net".into());
+        for path in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/ssl",
+            "/etc/ca-certificates",
+            "/etc/pki",
+        ] {
+            push_bind(&mut args, "--ro-bind-try", path, path);
+        }
+    }
+
+    push_bind(&mut args, "--ro-bind", "/usr", "/usr");
+    for root in ["/bin", "/sbin", "/lib", "/lib64", "/lib32"] {
+        if let Ok(meta) = std::fs::symlink_metadata(root) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::read_link(root) {
+                    push_bind(
+                        &mut args,
+                        "--symlink",
+                        target.to_string_lossy().into_owned(),
+                        root,
+                    );
+                }
+            } else {
+                push_bind(&mut args, "--ro-bind", root, root);
+            }
+        }
+    }
+    push_bind(&mut args, "--ro-bind-try", "/opt", "/opt");
+    for path in [
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+        "/etc/alternatives",
+        "/etc/fonts",
+        "/etc/vulkan",
+        "/etc/egl",
+        "/etc/glvnd",
+        "/etc/drirc",
+        "/etc/OpenCL",
+        "/etc/machine-id",
+        "/etc/localtime",
+        "/etc/passwd",
+        "/etc/group",
+    ] {
+        push_bind(&mut args, "--ro-bind-try", path, path);
+    }
+
+    // GPU, DRM, NVIDIA device nodes and ntsync.
+    push_bind(&mut args, "--dev-bind-try", "/dev/dri", "/dev/dri");
+    for dev in dev_entries_with_prefix("nvidia") {
+        push_bind(&mut args, "--dev-bind-try", &dev, &dev);
+    }
+    for path in [
+        "/sys/bus/pci",
+        "/sys/devices",
+        "/sys/dev/char",
+        "/sys/class/drm",
+    ] {
+        push_bind(&mut args, "--ro-bind-try", path, path);
+    }
+    if ctx.ntsync {
+        push_bind(&mut args, "--dev-bind-try", "/dev/ntsync", "/dev/ntsync");
+    }
+
+    push_bind(&mut args, "--dev-bind-try", "/dev/snd", "/dev/snd");
+
+    if sandbox.allow_controllers {
+        push_bind(&mut args, "--dev-bind-try", "/dev/input", "/dev/input");
+        for path in ["/run/udev", "/sys/class/input", "/sys/class/hidraw"] {
+            push_bind(&mut args, "--ro-bind-try", path, path);
+        }
+        for dev in dev_entries_with_prefix("hidraw") {
+            push_bind(&mut args, "--dev-bind-try", &dev, &dev);
+        }
+    }
+
+    // Home directory mount runs BEFORE $XDG_RUNTIME_DIR and per-session runtime binds so
+    // an isolated or host $HOME never shadows sockets or runtime files placed beneath it.
+    let effective_home: Utf8PathBuf = if sandbox.isolate_home {
+        let sandbox_home = norm_sandbox_home.as_deref().ok_or_else(|| {
+            SableError::invalid("sandbox_home path is required when isolate_home is enabled")
+        })?;
+        std::fs::create_dir_all(sandbox_home)?;
+        for sub in [".config", ".local/share", ".cache", ".local/state"] {
+            std::fs::create_dir_all(sandbox_home.join(sub))?;
+        }
+        push_bind(
+            &mut args,
+            "--bind",
+            sandbox_home.as_str(),
+            norm_host_home.as_str(),
+        );
+        spec.set_env("HOME", norm_host_home.as_str());
+        push_bind(&mut args, "--setenv", "HOME", norm_host_home.as_str());
+        for (var, sub) in [
+            ("XDG_CONFIG_HOME", ".config"),
+            ("XDG_DATA_HOME", ".local/share"),
+            ("XDG_CACHE_HOME", ".cache"),
+            ("XDG_STATE_HOME", ".local/state"),
+        ] {
+            push_bind(
+                &mut args,
+                "--setenv",
+                var,
+                norm_host_home.join(sub).as_str(),
+            );
+        }
+        sandbox_home.to_path_buf()
+    } else {
+        push_bind(
+            &mut args,
+            "--bind",
+            norm_host_home.as_str(),
+            norm_host_home.as_str(),
+        );
+        if !spec.env.contains_key("HOME") {
+            spec.set_env("HOME", norm_host_home.as_str());
+        }
+        norm_host_home.clone()
+    };
+
+    // Recreate a private $XDG_RUNTIME_DIR so host daemon and shim sockets stay hidden.
+    let xdg_runtime_dir = env_lookup(&spec.env, ctx.host_env, "XDG_RUNTIME_DIR").map(str::to_owned);
+    if let Some(xdg) = xdg_runtime_dir.as_deref() {
+        let xdg_path = Utf8Path::new(xdg);
+        let norm_xdg = normalize_path(xdg_path);
+        if norm_xdg.starts_with(&norm_host_home) {
+            push_flag(&mut args, "--tmpfs", norm_xdg.as_str());
+            push_bind(&mut args, "--chmod", "0700", norm_xdg.as_str());
+        } else {
+            push_flag(&mut args, "--dir", xdg);
+            push_bind(&mut args, "--chmod", "0700", xdg);
+        }
+
+        let wayland_name =
+            env_lookup(&spec.env, ctx.host_env, "WAYLAND_DISPLAY").unwrap_or("wayland-0");
+        let wayland_sock = if Utf8Path::new(wayland_name).is_absolute() {
+            Utf8PathBuf::from(wayland_name)
+        } else {
+            xdg_path.join(wayland_name)
+        };
+        let wayland_lock = format!("{wayland_sock}.lock");
+        push_bind(
+            &mut args,
+            "--bind-try",
+            wayland_sock.as_str(),
+            wayland_sock.as_str(),
+        );
+        push_bind(&mut args, "--bind-try", &wayland_lock, &wayland_lock);
+
+        let pw_name =
+            env_lookup(&spec.env, ctx.host_env, "PIPEWIRE_REMOTE").unwrap_or("pipewire-0");
+        let pw_sock = if Utf8Path::new(pw_name).is_absolute() {
+            Utf8PathBuf::from(pw_name)
+        } else {
+            xdg_path.join(pw_name)
+        };
+        push_bind(&mut args, "--bind-try", pw_sock.as_str(), pw_sock.as_str());
+
+        let pulse_sock = match env_lookup(&spec.env, ctx.host_env, "PULSE_SERVER") {
+            Some(val) if let Some(path) = val.strip_prefix("unix:") => Utf8PathBuf::from(path),
+            Some(val) if val.starts_with('/') => Utf8PathBuf::from(val),
+            _ => xdg_path.join("pulse/native"),
+        };
+        push_bind(
+            &mut args,
+            "--bind-try",
+            pulse_sock.as_str(),
+            pulse_sock.as_str(),
+        );
+    }
+
+    // Forward PulseAudio authentication cookie when home is isolated.
+    if sandbox.isolate_home {
+        let default_pulse_cookie = norm_host_home.join(".config/pulse/cookie");
+        let host_pulse_cookie = env_lookup(&spec.env, ctx.host_env, "PULSE_COOKIE")
+            .map(|p| normalize_path(Utf8Path::new(p)))
+            .or_else(|| {
+                default_pulse_cookie
+                    .exists()
+                    .then_some(default_pulse_cookie)
+            });
+        if let Some(cookie_src) = host_pulse_cookie {
+            let cookie_dst = match xdg_runtime_dir.as_deref() {
+                Some(xdg) => format!("{}/sable-pulse-cookie", normalize_path(Utf8Path::new(xdg))),
+                None => "/run/sable-pulse-cookie".to_string(),
+            };
+            push_bind(&mut args, "--ro-bind-try", cookie_src.as_str(), &cookie_dst);
+            push_bind(&mut args, "--setenv", "PULSE_COOKIE", &cookie_dst);
+        }
+    }
+
+    if let Some(conf) = ctx.mangohud_conf {
+        push_bind(&mut args, "--ro-bind", conf.as_str(), conf.as_str());
+    }
+
+    // Bind only the active X11 display socket read-only inside a private /tmp/.X11-unix dir,
+    // and place XAUTHORITY outside $HOME so home isolation never shadows it.
+    let display = env_lookup(&spec.env, ctx.host_env, "DISPLAY").map(str::to_owned);
+    if let Some(disp) = display.as_deref() {
+        if let Some(num) = parse_x11_display_num(disp) {
+            let sock = format!("/tmp/.X11-unix/X{num}");
+            push_flag(&mut args, "--dir", "/tmp/.X11-unix");
+            push_bind(&mut args, "--ro-bind-try", &sock, &sock);
+        }
+        let default_xauth = norm_host_home.join(".Xauthority");
+        let host_xauth = env_lookup(&spec.env, ctx.host_env, "XAUTHORITY")
+            .map(|p| normalize_path(Utf8Path::new(p)))
+            .or_else(|| default_xauth.exists().then_some(default_xauth));
+        if let Some(xauth_src) = host_xauth {
+            let xauth_dst = match xdg_runtime_dir.as_deref() {
+                Some(xdg) => format!("{}/sable-xauth", normalize_path(Utf8Path::new(xdg))),
+                None => "/run/sable-xauth".to_string(),
+            };
+            push_bind(&mut args, "--ro-bind-try", xauth_src.as_str(), &xauth_dst);
+            push_bind(&mut args, "--setenv", "XAUTHORITY", &xauth_dst);
+        }
+    }
+
+    // Collect game/prefix/working/exe directory mounts and sort shallowest-to-deepest so nested
+    // mounts (e.g. prefix inside install_dir or vice versa) never shadow each other.
+    let install_dir_bindable = norm_install_dir
+        .as_deref()
+        .filter(|d| !is_system_mounted(d) && !is_virtual_or_tmp_root(d));
+    let working_covers_home = norm_host_home.starts_with(&norm_working_dir)
+        && (sandbox.isolate_home || norm_working_dir != norm_host_home);
+    let working_excluded = working_covers_home
+        || is_system_mounted(&norm_working_dir)
+        || is_virtual_or_tmp_root(&norm_working_dir);
+    let working_covered = install_dir_bindable.is_some_and(|d| norm_working_dir.starts_with(d))
+        || norm_prefix
+            .as_deref()
+            .is_some_and(|p| norm_working_dir.starts_with(p))
+        || (!sandbox.isolate_home && norm_working_dir.starts_with(&norm_host_home));
+
+    let mut dir_mounts: Vec<(Utf8PathBuf, bool)> = Vec::new();
+    if let Some(install_dir) = install_dir_bindable {
+        dir_mounts.push((install_dir.to_path_buf(), !sandbox.read_only_game_dir));
+    }
+    if !working_excluded && !working_covered {
+        if !norm_working_dir.exists() {
+            let _ = std::fs::create_dir_all(&norm_working_dir);
+        }
+        dir_mounts.push((norm_working_dir.clone(), !sandbox.read_only_game_dir));
+    }
+
+    let mut single_file_bound: Option<Utf8PathBuf> = None;
+    if let Some(exe_dir) = norm_exe.parent().filter(|p| !p.as_str().is_empty()) {
+        let exe_dir_covers_home = norm_host_home.starts_with(exe_dir)
+            && (sandbox.isolate_home || exe_dir != norm_host_home);
+        if !is_system_mounted(exe_dir) && (exe_dir_covers_home || is_virtual_or_tmp_root(exe_dir)) {
+            if norm_exe.is_file() && norm_exe != norm_host_home {
+                single_file_bound = Some(norm_exe.clone());
+            }
+        } else {
+            let exe_covered = is_system_mounted(exe_dir)
+                || exe_dir.starts_with("/opt")
+                || install_dir_bindable.is_some_and(|d| exe_dir.starts_with(d))
+                || (!working_excluded && exe_dir.starts_with(&norm_working_dir))
+                || norm_prefix
+                    .as_deref()
+                    .is_some_and(|p| exe_dir.starts_with(p))
+                || (!sandbox.isolate_home && exe_dir.starts_with(&norm_host_home));
+            if !exe_covered {
+                dir_mounts.push((exe_dir.to_path_buf(), false));
+            }
+        }
+    }
+
+    if let Some(pfx) = norm_prefix.as_deref() {
+        std::fs::create_dir_all(pfx)?;
+        dir_mounts.push((pfx.to_path_buf(), true));
+    }
+
+    dir_mounts.sort_by(|a, b| {
+        a.0.components()
+            .count()
+            .cmp(&b.0.components().count())
+            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+    });
+    let mut merged_mounts: Vec<(Utf8PathBuf, bool)> = Vec::with_capacity(dir_mounts.len());
+    for (path, rw) in dir_mounts {
+        if let Some(last) = merged_mounts.last_mut()
+            && last.0 == path
+        {
+            last.1 |= rw;
+        } else {
+            merged_mounts.push((path, rw));
+        }
+    }
+    for (path, rw) in &merged_mounts {
+        let flag = if *rw { "--bind" } else { "--ro-bind" };
+        push_bind(&mut args, flag, path.as_str(), path.as_str());
+    }
+    if let Some(file) = &single_file_bound {
+        push_bind(&mut args, "--ro-bind", file.as_str(), file.as_str());
+    }
+
+    if let Some(pfx) = norm_prefix.as_deref() {
+        let meta = std::fs::metadata(pfx)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let wine_root = format!("/tmp/.wine-{uid}");
+        let server_dir = format!("{wine_root}/server-{:x}-{:x}", meta.dev(), meta.ino());
+        ensure_private_dir(Utf8Path::new(&wine_root), uid)?;
+        ensure_private_dir(Utf8Path::new(&server_dir), uid)?;
+        push_flag(&mut args, "--dir", &wine_root);
+        push_bind(&mut args, "--chmod", "0700", &wine_root);
+        push_bind(&mut args, "--bind", &server_dir, &server_dir);
+    }
+    if let Some(rt) = norm_runtime_dir.as_deref()
+        && !is_system_mounted(rt)
+        && !is_virtual_or_tmp_root(rt)
+    {
+        push_bind(&mut args, "--ro-bind", rt.as_str(), rt.as_str());
+    }
+
+    let mut allowed_roots: Vec<&Utf8Path> = vec![effective_home.as_path()];
+    if let Some(p) = norm_prefix.as_deref() {
+        allowed_roots.push(p);
+    }
+    if let Some(d) = norm_install_dir.as_deref() {
+        allowed_roots.push(d);
+    }
+    for template in ctx.save_paths {
+        let Some(src) = expand_save_template(
+            template,
+            norm_install_dir.as_deref(),
+            norm_prefix.as_deref(),
+            &effective_home,
+        ) else {
+            continue;
+        };
+        let Some(dst) = expand_save_template(
+            template,
+            norm_install_dir.as_deref(),
+            norm_prefix.as_deref(),
+            &norm_host_home,
+        ) else {
+            continue;
+        };
+        if !is_safe_under_roots(&src, &allowed_roots) {
+            tracing::warn!(
+                template,
+                path = %src,
+                "skipping save_path outside allowed roots or containing symlink"
+            );
+            continue;
+        }
+        if norm_install_dir.as_deref() == Some(src.as_path()) {
+            tracing::warn!(
+                template,
+                path = %src,
+                "skipping save_path targeting install_dir directly"
+            );
+            continue;
+        }
+        if !src.exists() {
+            if template.ends_with('/') || src.extension().is_none() {
+                if let Err(err) = std::fs::create_dir_all(&src) {
+                    tracing::warn!(path = %src, %err, "failed to create save_path directory");
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        if src.exists()
+            && !is_system_mounted(&src)
+            && !is_system_mounted(&dst)
+            && !is_virtual_or_tmp_root(&src)
+            && !is_virtual_or_tmp_root(&dst)
+            && !(sandbox.isolate_home && src == effective_home)
+        {
+            push_bind(&mut args, "--bind", src.as_str(), dst.as_str());
+        }
+    }
+
+    // Bind non-system program binaries (emulators, AppImages, custom wrappers, reaper) and their symlink targets.
+    let is_covered = |p: &Utf8Path| -> bool {
+        is_system_mounted(p)
+            || p.starts_with("/opt")
+            || merged_mounts.iter().any(|(d, _)| p.starts_with(d))
+            || norm_runtime_dir.as_deref().is_some_and(|rt| {
+                !is_system_mounted(rt) && !is_virtual_or_tmp_root(rt) && p.starts_with(rt)
+            })
+            || (!sandbox.isolate_home && p.starts_with(&norm_host_home))
+            || single_file_bound.as_deref() == Some(p)
+    };
+    let mut appimage = norm_exe
+        .as_str()
+        .to_ascii_lowercase()
+        .ends_with(".appimage");
+    let mut bound_progs: Vec<Utf8PathBuf> = Vec::new();
+    let inner_prog = wrapped_inner_program(&spec).map(str::to_owned);
+    for raw in [
+        Some(spec.program.as_str()),
+        inner_prog.as_deref(),
+        norm_reaper.as_deref().map(Utf8Path::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let p = Utf8Path::new(raw);
+        let norm_prog = if p.is_absolute() {
+            let np = normalize_path(p);
+            if !is_covered(&np) && !bound_progs.contains(&np) {
+                push_bind(&mut args, "--ro-bind", np.as_str(), np.as_str());
+                bound_progs.push(np.clone());
+            }
+            if np.as_str().to_ascii_lowercase().ends_with(".appimage") {
+                appimage = true;
+            }
+            Some(np)
+        } else {
+            if raw.to_ascii_lowercase().ends_with(".appimage") {
+                appimage = true;
+            }
+            None
+        };
+        let canon_src = norm_prog.as_deref().unwrap_or(p);
+        if let Ok(canon) = std::fs::canonicalize(canon_src.as_std_path())
+            && canon.is_file()
+            && let Ok(canon_utf8) = Utf8PathBuf::from_path_buf(canon)
+        {
+            let norm_canon = normalize_path(&canon_utf8);
+            if !is_covered(&norm_canon) && !bound_progs.contains(&norm_canon) {
+                push_bind(
+                    &mut args,
+                    "--ro-bind",
+                    norm_canon.as_str(),
+                    norm_canon.as_str(),
+                );
+                bound_progs.push(norm_canon.clone());
+            }
+            if norm_canon
+                .as_str()
+                .to_ascii_lowercase()
+                .ends_with(".appimage")
+            {
+                appimage = true;
+            }
+        }
+    }
+    if appimage {
+        push_bind(&mut args, "--setenv", "APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
+
+    for path in &extra_ro {
+        if path.as_str() == "/" || is_virtual_or_tmp_root(path) {
+            tracing::warn!(%path, "skipping protected root in extra_ro_binds");
+            continue;
+        }
+        push_bind(&mut args, "--ro-bind", path.as_str(), path.as_str());
+    }
+    for path in &extra_rw {
+        if path.as_str() == "/" || is_virtual_or_tmp_root(path) {
+            tracing::warn!(%path, "skipping protected root in extra_rw_binds");
+            continue;
+        }
+        push_bind(&mut args, "--bind", path.as_str(), path.as_str());
+    }
+
+    let chdir = if working_covers_home {
+        norm_host_home.as_str()
+    } else {
+        norm_working_dir.as_str()
+    };
+    push_flag(&mut args, "--chdir", chdir);
+    args.push("--".into());
+
+    if let Some(reaper) = norm_reaper.as_deref() {
+        spec = spec.wrap(reaper.as_str(), vec!["--reap".into(), "--".into()]);
+    }
+
+    Ok(spec.wrap(bwrap.as_str(), args))
+}
