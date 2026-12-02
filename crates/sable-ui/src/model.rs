@@ -1,17 +1,56 @@
-//! View-independent library logic: filtering, sorting, fuzzy search and grid virtualisation.
+//! View-independent library logic: sections, filtering, sorting, fuzzy search and grid virtualisation.
+
+use std::cmp::Reverse;
 
 use nucleo::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo::{Config, Matcher, Utf32Str};
+use sable_core::InstallState;
 use sable_ipc::GameSummary;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Section {
+    #[default]
+    Library,
+    Stores,
+    Runtimes,
+    Health,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Sort {
+    #[default]
+    Recent,
+    Name,
+    Playtime,
+}
+
+impl Sort {
+    pub const ALL: [Self; 3] = [Self::Recent, Self::Name, Self::Playtime];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Name => "Name",
+            Self::Playtime => "Playtime",
+        }
+    }
+}
+
+impl std::fmt::Display for Sort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Scope {
     #[default]
     All,
-    Favorites,
     Installed,
-    Running,
+    Favorites,
     RecentlyPlayed,
+    Running,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,17 +74,15 @@ impl Filter {
         match self {
             Filter::Scope(Scope::All) => true,
             Filter::Scope(Scope::Favorites) => g.favorite,
-            Filter::Scope(Scope::Installed) => {
-                g.install_state == sable_core::InstallState::Installed
-            }
+            Filter::Scope(Scope::Installed) => g.install_state == InstallState::Installed,
             Filter::Scope(Scope::Running) => g.running.is_some(),
             Filter::Scope(Scope::RecentlyPlayed) => g.last_played_at.is_some(),
             Filter::Store(store) => {
                 g.providers.iter().any(|p| p == store)
                     || (store == "local"
-                        && g.providers
-                            .iter()
-                            .all(|p| p == "local" || p == "lutris-import"))
+                        && g.providers.iter().all(|p| {
+                            matches!(p.as_str(), "local" | "lutris-import" | "retroachievements")
+                        }))
             }
             Filter::Category(c) => g.categories.iter().any(|x| x == c),
         }
@@ -63,6 +100,7 @@ fn unique<'a>(items: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
 pub fn sidebar_filters(games: &[GameSummary]) -> Vec<Filter> {
     let mut out = vec![
         Filter::Scope(Scope::All),
+        Filter::Scope(Scope::Installed),
         Filter::Scope(Scope::Favorites),
         Filter::Scope(Scope::RecentlyPlayed),
     ];
@@ -70,7 +108,7 @@ pub fn sidebar_filters(games: &[GameSummary]) -> Vec<Filter> {
         games
             .iter()
             .flat_map(|g| g.providers.iter().map(String::as_str))
-            .filter(|s| !matches!(*s, "lutris-import" | "lutris")),
+            .filter(|s| !matches!(*s, "lutris-import" | "lutris" | "retroachievements")),
     );
     out.extend(stores.into_iter().map(|s| Filter::Store(s.to_string())));
     let cats = unique(
@@ -82,16 +120,84 @@ pub fn sidebar_filters(games: &[GameSummary]) -> Vec<Filter> {
     out
 }
 
-/// Indices into `games` that pass `filter`, ordered for display.
+/// Top-level Deck scope pills.
+pub fn deck_scopes() -> Vec<Filter> {
+    vec![
+        Filter::Scope(Scope::All),
+        Filter::Scope(Scope::Installed),
+        Filter::Scope(Scope::Favorites),
+        Filter::Scope(Scope::RecentlyPlayed),
+    ]
+}
+
+/// Indices into `games` that pass `filter`, ordered by default rules.
 pub fn visible(games: &[GameSummary], filter: &Filter) -> Vec<usize> {
+    let sort = if matches!(filter, Filter::Scope(Scope::RecentlyPlayed)) {
+        Sort::Recent
+    } else {
+        Sort::Name
+    };
+    let mut search = Search::default();
+    visible_with(games, filter, "", sort, &mut search)
+}
+
+/// Indices into `games` matching `filter` and optional fuzzy `query`, ordered by `sort`.
+pub fn visible_with(
+    games: &[GameSummary],
+    filter: &Filter,
+    query: &str,
+    sort: Sort,
+    search: &mut Search,
+) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..games.len())
         .filter(|i| filter.matches(&games[*i]))
         .collect();
-    if matches!(filter, Filter::Scope(Scope::RecentlyPlayed)) {
-        idx.sort_by_key(|i| std::cmp::Reverse(games[*i].last_played_at));
-    } else {
-        idx.sort_by(|a, b| natural_cmp(&games[*a].sort_title, &games[*b].sort_title));
+
+    if !query.trim().is_empty() {
+        return search.rank(query, idx.into_iter().map(|i| (i, games[i].title.as_str())));
     }
+
+    match sort {
+        Sort::Recent => {
+            idx.sort_by(|&a, &b| {
+                Reverse(games[a].running.is_some())
+                    .cmp(&Reverse(games[b].running.is_some()))
+                    .then_with(|| {
+                        Reverse(games[a].last_played_at).cmp(&Reverse(games[b].last_played_at))
+                    })
+                    .then_with(|| natural_cmp(&games[a].sort_title, &games[b].sort_title))
+            });
+        }
+        Sort::Name => {
+            idx.sort_by(|&a, &b| natural_cmp(&games[a].sort_title, &games[b].sort_title));
+        }
+        Sort::Playtime => {
+            idx.sort_by(|&a, &b| {
+                Reverse(games[a].playtime_seconds)
+                    .cmp(&Reverse(games[b].playtime_seconds))
+                    .then_with(|| natural_cmp(&games[a].sort_title, &games[b].sort_title))
+            });
+        }
+    }
+    idx
+}
+
+/// Up to 4 recently played installed games for the Continue Playing strip.
+pub fn continue_playing(games: &[GameSummary]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..games.len())
+        .filter(|&i| {
+            let g = &games[i];
+            !g.hidden
+                && g.install_state == InstallState::Installed
+                && (g.last_played_at.is_some() || g.running.is_some())
+        })
+        .collect();
+    idx.sort_by(|&a, &b| {
+        Reverse(games[a].running.is_some())
+            .cmp(&Reverse(games[b].running.is_some()))
+            .then_with(|| Reverse(games[a].last_played_at).cmp(&Reverse(games[b].last_played_at)))
+    });
+    idx.truncate(4);
     idx
 }
 
@@ -172,11 +278,11 @@ pub struct GridWindow {
 }
 
 /// Minimum cover width; the grid stretches cards beyond it to fill each row.
-pub const CARD_WIDTH: f32 = 176.0;
+pub const CARD_WIDTH: f32 = 184.0;
 /// Covers wider than this add a column instead of growing further.
-pub const CARD_MAX_WIDTH: f32 = 232.0;
-pub const CARD_CAPTION: f32 = 56.0;
-pub const GRID_GAP: f32 = 28.0;
+pub const CARD_MAX_WIDTH: f32 = 224.0;
+pub const CARD_CAPTION: f32 = 54.0;
+pub const GRID_GAP: f32 = 24.0;
 pub const BUFFER_ROWS: usize = 2;
 
 /// Rows intersecting the viewport plus [`BUFFER_ROWS`] on each side.

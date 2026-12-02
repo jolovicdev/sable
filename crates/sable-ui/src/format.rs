@@ -91,6 +91,7 @@ pub fn store_label(provider: &str) -> &str {
         "epic" => "Epic",
         "amazon" => "Amazon",
         "itch" => "itch.io",
+        "retroachievements" => "RetroAchievements",
         "local" | "lutris-import" => "Local & ROMs",
         other => other,
     }
@@ -123,6 +124,28 @@ pub fn runner_label(runner: &str) -> String {
             .strip_prefix("emulator:")
             .map(capitalize)
             .unwrap_or_else(|| other.to_string()),
+    }
+}
+
+pub fn protondb_label(tier: &str) -> String {
+    match tier.to_ascii_lowercase().as_str() {
+        "platinum" => "Platinum".into(),
+        "gold" => "Gold".into(),
+        "silver" => "Silver".into(),
+        "bronze" => "Bronze".into(),
+        "borked" => "Borked".into(),
+        "native" => "Native".into(),
+        _ => capitalize(tier),
+    }
+}
+
+pub fn deck_status_label(status: &str) -> String {
+    match status.to_ascii_lowercase().as_str() {
+        "verified" => "Verified".into(),
+        "playable" => "Playable".into(),
+        "unsupported" => "Unsupported".into(),
+        "unknown" => "Unknown".into(),
+        _ => capitalize(status),
     }
 }
 

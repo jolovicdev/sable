@@ -1,22 +1,32 @@
-//! Provenance inspector: edits to a game's configuration layer.
+//! Provenance inspector: edits to a configuration layer.
 //!
 //! The inspector shows the resolved configuration with the layer each value
-//! came from. Edits are written to the game layer only; resetting a field
-//! removes it from the game layer so the inherited value applies again.
+//! came from. Edits are written to the active layer only; resetting a field
+//! removes it from that layer so the inherited value applies again.
 
-use sable_core::config::{GamescopeSpec, GpuSelector, HookCommand, MangoHudSpec};
+use camino::Utf8PathBuf;
+use sable_core::config::{GamescopeSpec, GpuSelector, HookCommand, MangoHudSpec, SandboxSpec};
 use sable_core::{ConfigPatch, ConfigSource, EnvOp, ResolvedConfig};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
     Launch,
+    Sandbox,
     Graphics,
     Environment,
     Saves,
 }
 
 impl Tab {
+    pub const ALL: [Self; 5] = [
+        Self::Launch,
+        Self::Sandbox,
+        Self::Graphics,
+        Self::Environment,
+        Self::Saves,
+    ];
+
     /// The switches this tab shows, in the order controller focus visits them.
     pub fn switches(self) -> &'static [Switch] {
         match self {
@@ -28,6 +38,13 @@ impl Tab {
                 Switch::InhibitSleep,
             ],
             Self::Graphics => &[Switch::Wayland, Switch::Hdr],
+            Self::Sandbox => &[
+                Switch::Sandbox(SandboxToggle::Enabled),
+                Switch::Sandbox(SandboxToggle::IsolateHome),
+                Switch::Sandbox(SandboxToggle::IsolateNetwork),
+                Switch::Sandbox(SandboxToggle::ReadOnlyGameDir),
+                Switch::Sandbox(SandboxToggle::AllowControllers),
+            ],
             Self::Environment | Self::Saves => &[],
         }
     }
@@ -42,40 +59,168 @@ pub enum Switch {
     Hdr,
     Gamemode,
     InhibitSleep,
+    Sandbox(SandboxToggle),
 }
 
 macro_rules! switches {
-    ($(($v:ident, $f:ident, $label:expr)),+ $(,)?) => {
+    ($(($v:ident, $f:ident, $label:expr, $desc:expr)),+ $(,)?) => {
         impl Switch {
             pub fn field(self) -> &'static str {
-                match self { $(Self::$v => stringify!($f)),+ }
+                match self {
+                    $(Self::$v => stringify!($f),)+
+                    Self::Sandbox(_) => "sandbox",
+                }
             }
 
             pub fn label(self) -> &'static str {
-                match self { $(Self::$v => $label),+ }
+                match self {
+                    $(Self::$v => $label,)+
+                    Self::Sandbox(t) => t.label(),
+                }
+            }
+
+            pub fn description(self) -> &'static str {
+                match self {
+                    $(Self::$v => $desc,)+
+                    Self::Sandbox(t) => t.description(),
+                }
             }
 
             pub fn resolved(self, r: &ResolvedConfig) -> (bool, ConfigSource) {
-                let s = match self { $(Self::$v => &r.$f),+ };
-                (s.value.unwrap_or(false), s.source)
+                match self {
+                    $(Self::$v => {
+                        let s = &r.$f;
+                        (s.value.unwrap_or(false), s.source)
+                    })+
+                    Self::Sandbox(t) => {
+                        let sb = r.sandbox.value.clone().unwrap_or_default();
+                        (t.get(&sb), r.sandbox.source)
+                    }
+                }
             }
 
-            fn slot(self, p: &mut ConfigPatch) -> &mut Option<bool> {
-                match self { $(Self::$v => &mut p.$f),+ }
+            pub fn edit(self, r: Option<&ResolvedConfig>, value: bool) -> Edit {
+                match self {
+                    Self::Sandbox(toggle) => Edit::SandboxToggle {
+                        toggle,
+                        value,
+                        base: r.and_then(|cfg| cfg.sandbox.value.clone()).unwrap_or_default(),
+                    },
+                    other => Edit::Switch(other, value),
+                }
+            }
+
+            fn slot(self, p: &mut ConfigPatch) -> Option<&mut Option<bool>> {
+                match self {
+                    $(Self::$v => Some(&mut p.$f),)+
+                    Self::Sandbox(_) => None,
+                }
             }
         }
     };
 }
 
 switches!(
-    (Esync, esync, "Esync"),
-    (Fsync, fsync, "Fsync"),
-    (Ntsync, ntsync, "NTSYNC"),
-    (Wayland, wine_wayland, "Native Wayland"),
-    (Hdr, hdr, "HDR"),
-    (Gamemode, gamemode, "GameMode"),
-    (InhibitSleep, inhibit_sleep, "Keep the screen awake"),
+    (
+        Esync,
+        esync,
+        "Esync",
+        "Eventfd-based Wine synchronization for lower CPU overhead"
+    ),
+    (
+        Fsync,
+        fsync,
+        "Fsync",
+        "Futex-based synchronization; requires Linux 5.16 or newer"
+    ),
+    (
+        Ntsync,
+        ntsync,
+        "NTSYNC",
+        "Kernel NT synchronization driver; disables Esync and Fsync when active"
+    ),
+    (
+        Wayland,
+        wine_wayland,
+        "Native Wayland",
+        "Run Wine windows directly on Wayland instead of XWayland"
+    ),
+    (
+        Hdr,
+        hdr,
+        "HDR",
+        "Enable HDR output when running under a compatible Wayland compositor"
+    ),
+    (
+        Gamemode,
+        gamemode,
+        "GameMode",
+        "Request CPU performance governor and I/O priority while playing"
+    ),
+    (
+        InhibitSleep,
+        inhibit_sleep,
+        "Keep the screen awake",
+        "Prevent display dimming or system sleep during a session"
+    ),
 );
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxToggle {
+    Enabled,
+    IsolateHome,
+    IsolateNetwork,
+    ReadOnlyGameDir,
+    AllowControllers,
+}
+
+impl SandboxToggle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Enabled => "Enable Bubblewrap sandbox",
+            Self::IsolateHome => "Isolate home folder",
+            Self::IsolateNetwork => "Block network access",
+            Self::ReadOnlyGameDir => "Read-only game folder",
+            Self::AllowControllers => "Allow gamepads & controllers",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Enabled => "Isolate the game process using Linux namespaces and bind mounts",
+            Self::IsolateHome => {
+                "Prevent the game from reading or modifying your real home directory"
+            }
+            Self::IsolateNetwork => {
+                "Unshare the network namespace so the game cannot reach the internet"
+            }
+            Self::ReadOnlyGameDir => "Mount the install directory read-only during play",
+            Self::AllowControllers => {
+                "Pass through evdev and hidraw input devices into the sandbox"
+            }
+        }
+    }
+
+    pub fn get(self, spec: &SandboxSpec) -> bool {
+        match self {
+            Self::Enabled => spec.enabled,
+            Self::IsolateHome => spec.isolate_home,
+            Self::IsolateNetwork => spec.isolate_network,
+            Self::ReadOnlyGameDir => spec.read_only_game_dir,
+            Self::AllowControllers => spec.allow_controllers,
+        }
+    }
+
+    pub fn set(self, spec: &mut SandboxSpec, value: bool) {
+        match self {
+            Self::Enabled => spec.enabled = value,
+            Self::IsolateHome => spec.isolate_home = value,
+            Self::IsolateNetwork => spec.isolate_network = value,
+            Self::ReadOnlyGameDir => spec.read_only_game_dir = value,
+            Self::AllowControllers => spec.allow_controllers = value,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -84,7 +229,10 @@ pub enum Edit {
     Prefix(String),
     /// Output resolution for gamescope; `None` turns gamescope off.
     Gamescope(Option<(u32, u32)>),
-    MangoHud(bool),
+    MangoHud {
+        enabled: bool,
+        base: MangoHudSpec,
+    },
     FpsLimit(Option<u32>),
     Gpu(Option<GpuSelector>),
     EnvSet(String, String),
@@ -92,6 +240,17 @@ pub enum Edit {
     SavePaths(Vec<String>),
     PreLaunch(String),
     PostExit(String),
+    SandboxToggle {
+        toggle: SandboxToggle,
+        value: bool,
+        base: SandboxSpec,
+    },
+    SandboxBinds {
+        ro: Vec<Utf8PathBuf>,
+        rw: Vec<Utf8PathBuf>,
+        base: SandboxSpec,
+    },
+    SandboxHome(String),
 }
 
 /// Save paths as one line for a single-line input, separated by semicolons.
@@ -102,6 +261,22 @@ pub fn save_paths_line(paths: &[String]) -> String {
 /// The paths in a line written by [`save_paths_line`] or typed by the user.
 pub fn split_save_paths(line: &str) -> Vec<String> {
     line.split(';').map(str::to_string).collect()
+}
+
+pub fn utf8_paths_line(paths: &[Utf8PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+pub fn split_utf8_paths(line: &str) -> Vec<Utf8PathBuf> {
+    line.split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(Utf8PathBuf::from)
+        .collect()
 }
 
 /// A hook as one editable line: the program and its arguments, each quoted when it
@@ -177,10 +352,20 @@ fn edit_hook(hook: &mut Option<HookCommand>, line: &str) {
     }
 }
 
-/// Applies an edit to the game layer.
+/// Applies an edit to the configuration layer.
 pub fn apply(patch: &mut ConfigPatch, edit: Edit) {
     match edit {
-        Edit::Switch(s, on) => *s.slot(patch) = Some(on),
+        Edit::Switch(s, on) => match s {
+            Switch::Sandbox(toggle) => {
+                let spec = patch.sandbox.get_or_insert_with(SandboxSpec::default);
+                toggle.set(spec, on);
+            }
+            _ => {
+                if let Some(slot) = s.slot(patch) {
+                    *slot = Some(on);
+                }
+            }
+        },
         Edit::Runtime(id) => patch.runtime_id = id,
         Edit::Prefix(p) => patch.prefix_path = (!p.trim().is_empty()).then(|| p.trim().into()),
         Edit::Gamescope(Some((w, h))) => {
@@ -188,7 +373,9 @@ pub fn apply(patch: &mut ConfigPatch, edit: Edit) {
             (spec.output_width, spec.output_height) = (Some(w), Some(h));
         }
         Edit::Gamescope(None) => patch.gamescope = None,
-        Edit::MangoHud(on) => patch.mangohud.get_or_insert_with(Default::default).enabled = on,
+        Edit::MangoHud { enabled, base } => {
+            patch.mangohud.get_or_insert(base).enabled = enabled;
+        }
         Edit::FpsLimit(limit) => {
             let spec = patch.mangohud.get_or_insert_with(|| MangoHudSpec {
                 enabled: true,
@@ -214,6 +401,22 @@ pub fn apply(patch: &mut ConfigPatch, edit: Edit) {
         }
         Edit::PreLaunch(line) => edit_hook(&mut patch.pre_launch_cmd, &line),
         Edit::PostExit(line) => edit_hook(&mut patch.post_exit_cmd, &line),
+        Edit::SandboxToggle {
+            toggle,
+            value,
+            base,
+        } => {
+            let spec = patch.sandbox.get_or_insert(base);
+            toggle.set(spec, value);
+        }
+        Edit::SandboxBinds { ro, rw, base } => {
+            let spec = patch.sandbox.get_or_insert(base);
+            spec.extra_ro_binds = ro;
+            spec.extra_rw_binds = rw;
+        }
+        Edit::SandboxHome(path) => {
+            patch.sandbox_home = (!path.trim().is_empty()).then(|| path.trim().into());
+        }
     }
 }
 
@@ -355,5 +558,50 @@ mod tests {
         );
         apply(&mut game, Edit::Gamescope(None));
         assert!(game.gamescope.is_none());
+    }
+
+    #[test]
+    fn sandbox_edits_preserve_siblings_and_reset() {
+        let mut game = ConfigPatch::default();
+        let base = SandboxSpec::default();
+        apply(
+            &mut game,
+            Edit::SandboxToggle {
+                toggle: SandboxToggle::Enabled,
+                value: true,
+                base: base.clone(),
+            },
+        );
+        apply(
+            &mut game,
+            Edit::SandboxToggle {
+                toggle: SandboxToggle::IsolateNetwork,
+                value: true,
+                base: base.clone(),
+            },
+        );
+        apply(
+            &mut game,
+            Edit::SandboxBinds {
+                ro: split_utf8_paths("/opt/mods; /usr/share/fonts"),
+                rw: split_utf8_paths("/home/u/saves"),
+                base,
+            },
+        );
+        apply(&mut game, Edit::SandboxHome("/home/u/sandbox".into()));
+        let spec = game.sandbox.as_ref().unwrap();
+        assert!(spec.enabled);
+        assert!(spec.isolate_network);
+        assert!(spec.isolate_home);
+        assert!(spec.allow_controllers);
+        assert_eq!(spec.extra_ro_binds.len(), 2);
+        assert_eq!(spec.extra_rw_binds.len(), 1);
+        assert_eq!(
+            game.sandbox_home.as_ref().map(|p| p.as_str()),
+            Some("/home/u/sandbox")
+        );
+        assert!(game.clear("sandbox"));
+        assert!(game.clear("sandbox_home"));
+        assert!(game.is_empty());
     }
 }

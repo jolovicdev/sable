@@ -66,9 +66,9 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     let art = textureSample(src, samp, uv).rgb;
     let canvas = p.b.rgb;
     // Lower horizon: the backdrop resolves into the canvas so text there stays readable.
-    let horizon = smoothstep(0.35, 0.97, local.y);
-    // Reading side: a soft left falloff behind the title and metadata.
-    let side = (1.0 - smoothstep(0.0, 0.6, local.x)) * 0.45;
+    let horizon = smoothstep(0.28, 0.96, local.y);
+    // Reading side: a soft left falloff behind the cover, title, and metadata.
+    let side = (1.0 - smoothstep(0.0, 0.56, local.x)) * 0.48;
     var colour = mix(art * p.b.w, canvas, clamp(horizon + side * (1.0 - horizon), 0.0, 1.0));
     colour += vec3<f32>((ign(in.pos.xy) - 0.5) / 255.0);
     return vec4<f32>(colour, 1.0);

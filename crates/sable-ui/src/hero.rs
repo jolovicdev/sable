@@ -1,10 +1,11 @@
 //! Full-bleed hero backdrop rendered with a custom WGSL pipeline.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use iced::wgpu::{self, util::DeviceExt, *};
+use iced::widget::image as iced_image;
 use iced::widget::shader::{self, Pipeline as ShaderPipeline, Viewport};
 use iced::{Color, Rectangle, mouse};
 
@@ -15,9 +16,62 @@ pub struct Artwork {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// True for wide hero banners (rendered crisp); false for cover fallbacks (Kawase blurred).
+    pub crisp: bool,
+    fallback: OnceLock<iced_image::Handle>,
 }
 
-/// Shader program drawing the blurred, darkened backdrop of `art`.
+impl Artwork {
+    pub fn new(key: u64, width: u32, height: u32, rgba: Vec<u8>, crisp: bool) -> Self {
+        Self {
+            key,
+            width,
+            height,
+            rgba,
+            crisp,
+            fallback: OnceLock::new(),
+        }
+    }
+
+    /// Aspect-matched fallback image for software renderers where WGSL shaders do not run.
+    pub fn fallback_handle(&self, target_aspect: f32) -> iced_image::Handle {
+        self.fallback
+            .get_or_init(|| build_fallback_handle(self, target_aspect))
+            .clone()
+    }
+}
+
+fn build_fallback_handle(art: &Artwork, target_aspect: f32) -> iced_image::Handle {
+    let Some(img) = image::RgbaImage::from_raw(art.width, art.height, art.rgba.clone()) else {
+        return iced_image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]);
+    };
+    let (w, h) = (img.width(), img.height());
+    let src_aspect = w as f32 / h.max(1) as f32;
+    let cropped = if src_aspect > target_aspect {
+        let new_w = ((h as f32 * target_aspect).round() as u32).clamp(1, w);
+        let x = (w - new_w) / 2;
+        image::imageops::crop_imm(&img, x, 0, new_w, h).to_image()
+    } else {
+        let new_h = ((w as f32 / target_aspect).round() as u32).clamp(1, h);
+        // Bias slightly upward so portraits/characters stay framed cleanly.
+        let y = ((h - new_h) / 3).min(h - new_h);
+        image::imageops::crop_imm(&img, 0, y, w, new_h).to_image()
+    };
+    let out = if art.crisp {
+        cropped
+    } else {
+        let small = image::imageops::resize(
+            &cropped,
+            320,
+            (320.0 / target_aspect).round().max(1.0) as u32,
+            image::imageops::FilterType::Triangle,
+        );
+        image::imageops::blur(&small, 7.0)
+    };
+    iced_image::Handle::from_rgba(out.width(), out.height(), out.into_raw())
+}
+
+/// Shader program drawing the composited backdrop of `art`.
 #[derive(Clone, Debug)]
 pub struct Backdrop {
     pub art: Arc<Artwork>,
@@ -38,13 +92,13 @@ impl<Message> shader::Program<Message> for Backdrop {
 const LEVELS: usize = 4;
 type Params = [[f32; 4]; 3];
 
-struct Blurred {
+struct CachedArt {
     width: u32,
     height: u32,
-    /// Blur passes, recorded once on the first render.
     passes: Vec<(bool, TextureView, BindGroup)>,
-    blurred: AtomicBool,
+    prepared: AtomicBool,
     composite: BindGroup,
+    used: bool,
 }
 
 pub struct Pipeline {
@@ -55,8 +109,8 @@ pub struct Pipeline {
     sampler: Sampler,
     format: TextureFormat,
     composite_params: Buffer,
-    cache: HashMap<u64, Blurred>,
-    current: Option<u64>,
+    cache: HashMap<(u64, bool), CachedArt>,
+    bounds_valid: bool,
 }
 
 fn to_bytes(p: Params) -> [u8; 48] {
@@ -109,6 +163,17 @@ fn draw_pass(
     pipeline: &RenderPipeline,
     bind: &BindGroup,
 ) {
+    let clamped_scissor = if let Some(c) = scissor {
+        let size = view.texture().size();
+        let w = c.width.min(size.width.saturating_sub(c.x));
+        let h = c.height.min(size.height.saturating_sub(c.y));
+        if w == 0 || h == 0 {
+            return;
+        }
+        Some((c.x, c.y, w, h))
+    } else {
+        None
+    };
     let load = if clear {
         LoadOp::Clear(wgpu::Color::BLACK)
     } else {
@@ -129,8 +194,8 @@ fn draw_pass(
         timestamp_writes: None,
         occlusion_query_set: None,
     });
-    if let Some(c) = scissor {
-        rp.set_scissor_rect(c.x, c.y, c.width.max(1), c.height.max(1));
+    if let Some((x, y, w, h)) = clamped_scissor {
+        rp.set_scissor_rect(x, y, w, h);
     }
     rp.set_pipeline(pipeline);
     rp.set_bind_group(0, bind, &[]);
@@ -218,13 +283,12 @@ impl ShaderPipeline for Pipeline {
             sampler,
             format,
             cache: HashMap::new(),
-            current: None,
+            bounds_valid: false,
         }
     }
 
     fn trim(&mut self) {
-        let current = self.current;
-        self.cache.retain(|k, _| Some(*k) == current);
+        self.cache.retain(|_, v| std::mem::take(&mut v.used));
     }
 }
 
@@ -251,14 +315,25 @@ impl Pipeline {
     }
 
     fn prepare_art(&mut self, device: &Device, queue: &Queue, art: &Artwork) {
-        if self.cache.contains_key(&art.key) {
+        let expected_len = (art.width as usize)
+            .checked_mul(art.height as usize)
+            .and_then(|px| px.checked_mul(4));
+        if art.width == 0 || art.height == 0 || expected_len != Some(art.rgba.len()) {
             return;
         }
-        let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT;
+        let cache_key = (art.key, art.crisp);
+        if self.cache.contains_key(&cache_key) {
+            return;
+        }
+        let src_format = if self.format.is_srgb() {
+            TextureFormat::Rgba8UnormSrgb
+        } else {
+            TextureFormat::Rgba8Unorm
+        };
         let source = tex(
             device,
             (art.width, art.height),
-            TextureFormat::Rgba8UnormSrgb,
+            src_format,
             TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
         );
         let buf_layout = TexelCopyBufferLayout {
@@ -272,7 +347,26 @@ impl Pipeline {
             buf_layout,
             ext(art.width, art.height),
         );
-        let mut views = vec![source.create_view(&Default::default())];
+        let src_view = source.create_view(&Default::default());
+
+        if art.crisp {
+            let composite = self.bind(device, &src_view, &self.composite_params);
+            self.cache.insert(
+                cache_key,
+                CachedArt {
+                    width: art.width,
+                    height: art.height,
+                    passes: Vec::new(),
+                    prepared: AtomicBool::new(true),
+                    composite,
+                    used: true,
+                },
+            );
+            return;
+        }
+
+        let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT;
+        let mut views = vec![src_view];
         let mut sizes = vec![(art.width, art.height)];
         for level in 1..=LEVELS {
             let sz = ((art.width >> level).max(1), (art.height >> level).max(1));
@@ -310,13 +404,14 @@ impl Pipeline {
         let composite = self.bind(device, &src, &self.composite_params);
         let (width, height) = sizes[1];
         self.cache.insert(
-            art.key,
-            Blurred {
+            cache_key,
+            CachedArt {
                 width,
                 height,
                 passes,
-                blurred: AtomicBool::new(false),
+                prepared: AtomicBool::new(false),
                 composite,
+                used: true,
             },
         );
     }
@@ -333,15 +428,26 @@ impl shader::Primitive for Backdrop {
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
-        pipeline.prepare_art(device, queue, &self.art);
-        pipeline.current = Some(self.art.key);
-        let Some(blurred) = pipeline.cache.get(&self.art.key) else {
+        if bounds.width <= 0.0 || bounds.height <= 0.0 {
+            pipeline.bounds_valid = false;
             return;
-        };
+        }
         let scale = viewport.scale_factor();
         let (bw, bh) = (bounds.width * scale, bounds.height * scale);
+        if bw <= 0.0 || bh <= 0.0 {
+            pipeline.bounds_valid = false;
+            return;
+        }
+        pipeline.prepare_art(device, queue, &self.art);
+        let cache_key = (self.art.key, self.art.crisp);
+        let Some(cached) = pipeline.cache.get_mut(&cache_key) else {
+            pipeline.bounds_valid = false;
+            return;
+        };
+        cached.used = true;
+        pipeline.bounds_valid = true;
         // Cover fit: scale the artwork so it fills the bounds, cropping the overflow evenly.
-        let (iw, ih) = (blurred.width as f32, blurred.height as f32);
+        let (iw, ih) = (cached.width as f32, cached.height as f32);
         let fit = (bw / iw).max(bh / ih);
         let (uw, uh) = (bw / (iw * fit), bh / (ih * fit));
         // Shader output to an sRGB target is encoded by the hardware, so the canvas must be linear.
@@ -355,14 +461,14 @@ impl shader::Primitive for Backdrop {
             }
         };
         let params: Params = [
-            [uw, uh, (1.0 - uw) * 0.5, (1.0 - uh) * 0.2],
+            [uw, uh, (1.0 - uw) * 0.5, (1.0 - uh) * 0.3],
             [
                 lin(self.canvas.r),
                 lin(self.canvas.g),
                 lin(self.canvas.b),
                 self.dim,
             ],
-            [bounds.x * scale, bounds.y * scale, bw.max(1.0), bh.max(1.0)],
+            [bounds.x * scale, bounds.y * scale, bw, bh],
         ];
         queue.write_buffer(&pipeline.composite_params, 0, &to_bytes(params));
     }
@@ -374,11 +480,14 @@ impl shader::Primitive for Backdrop {
         target: &TextureView,
         clip: &Rectangle<u32>,
     ) {
-        let Some(blurred) = pipeline.cache.get(&self.art.key) else {
+        if !pipeline.bounds_valid || clip.width == 0 || clip.height == 0 {
+            return;
+        }
+        let Some(cached) = pipeline.cache.get(&(self.art.key, self.art.crisp)) else {
             return;
         };
-        if !blurred.blurred.swap(true, Ordering::AcqRel) {
-            for (down, view, bind) in &blurred.passes {
+        if !cached.prepared.swap(true, Ordering::AcqRel) {
+            for (down, view, bind) in &cached.passes {
                 let p = if *down { &pipeline.down } else { &pipeline.up };
                 draw_pass(encoder, view, true, None, p, bind);
             }
@@ -389,7 +498,7 @@ impl shader::Primitive for Backdrop {
             false,
             Some(clip),
             &pipeline.composite,
-            &blurred.composite,
+            &cached.composite,
         );
     }
 }
