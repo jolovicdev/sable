@@ -36,6 +36,7 @@ fn sample_session(game_id: GameId, started_at: i64) -> Session {
         exit_code: None,
         failure_reason: None,
         log_path: "/tmp/x.log".into(),
+        effective_home: None,
     }
 }
 

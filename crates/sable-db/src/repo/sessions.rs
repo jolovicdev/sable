@@ -8,7 +8,7 @@ use crate::sql::*;
 table_model!(Session, "sessions", [
     id: str, game_id: str, target_id: str_opt, state: str, cgroup_unit: raw, shim_pid: raw,
     boot_id: raw, started_at: raw, ended_at: raw, duration_seconds: raw, exit_code: raw,
-    failure_reason: raw, log_path: path, kind: db
+    failure_reason: raw, log_path: path, kind: db, effective_home: path_opt
 ]);
 
 crud_fns!(insert Session; get SessionId => Session;);

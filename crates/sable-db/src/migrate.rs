@@ -15,6 +15,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         5,
         include_str!("../migrations/0005_metadata_and_achievements.sql"),
     ),
+    (
+        6,
+        include_str!("../migrations/0006_session_effective_home.sql"),
+    ),
 ];
 
 /// Location of the safety copy written before migrating `db_path` to `version`.

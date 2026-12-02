@@ -407,6 +407,13 @@ fn replacing_artwork_writes_new_filename_and_removes_old() {
     let second = thumbs::process(&blue, MediaKind::Cover, &out).unwrap();
     assert_ne!(second.path, first.path);
     assert!(second.path.is_file());
+    // Old files remain intact until the database commit succeeds and prune_stale runs.
+    assert!(first.path.is_file());
+    assert!(legacy.is_file());
+    assert!(unrelated.is_file());
+
+    thumbs::prune_stale(&out, MediaKind::Cover, &second.path);
+    assert!(second.path.is_file());
     assert!(!first.path.exists());
     assert!(!legacy.exists());
     assert!(unrelated.is_file());
