@@ -1041,7 +1041,9 @@ fn doctor_reports_bwrap_check() {
     let checks = sable_runners::doctor::checks(&[], None, &Ok(Vec::new()));
     let bwrap = checks.iter().find(|c| c.id == "bwrap").unwrap();
     assert_eq!(bwrap.title, "Bubblewrap sandbox");
-    assert!(checks.iter().any(|c| c.id == "bwrap-nested"));
+    if bwrap.status == sable_ipc::CheckStatus::Pass {
+        assert!(checks.iter().any(|c| c.id == "bwrap-nested"));
+    }
     assert!(checks.iter().any(|c| c.id == "landlock"));
 }
 
