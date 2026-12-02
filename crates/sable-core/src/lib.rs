@@ -14,8 +14,8 @@ pub mod text;
 pub mod time;
 
 pub use config::{
-    ConfigPatch, ConfigSource, DllOverrideMode, EnvOp, ResolvedConfig, ResolvedEnv, Sourced,
-    resolve_config,
+    ConfigPatch, ConfigSource, DllOverrideMode, EnvOp, ResolvedConfig, ResolvedEnv, SandboxSpec,
+    Sourced, resolve_config,
 };
 pub use error::{ErrorCode, SableError};
 pub use game::{Game, InstallState, LaunchTarget, RunnerKind, SessionState};

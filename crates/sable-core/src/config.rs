@@ -58,6 +58,15 @@ pub struct Sourced<T> {
     pub source: ConfigSource,
 }
 
+impl<T: Default> Default for Sourced<T> {
+    fn default() -> Self {
+        Self {
+            value: T::default(),
+            source: ConfigSource::Default,
+        }
+    }
+}
+
 fn sourced<T>(value: T, source: ConfigSource) -> Sourced<T> {
     Sourced { value, source }
 }
@@ -125,6 +134,40 @@ pub struct MangoHudSpec {
     pub preset: Option<u8>,
     pub metrics: Vec<String>,
     pub fps_limit: Option<u32>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SandboxSpec {
+    pub enabled: bool,
+    pub isolate_network: bool,
+    #[serde(default = "default_true")]
+    pub isolate_home: bool,
+    pub read_only_game_dir: bool,
+    #[serde(default = "default_true")]
+    pub allow_controllers: bool,
+    #[serde(default)]
+    pub extra_ro_binds: Vec<Utf8PathBuf>,
+    #[serde(default)]
+    pub extra_rw_binds: Vec<Utf8PathBuf>,
+}
+
+impl Default for SandboxSpec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            isolate_network: false,
+            isolate_home: true,
+            read_only_game_dir: false,
+            allow_controllers: true,
+            extra_ro_binds: Vec::new(),
+            extra_rw_binds: Vec::new(),
+        }
+    }
 }
 
 /// Physical GPU selected for a launch, matched against Vulkan device properties.
@@ -298,7 +341,8 @@ macro_rules! config_fields {
         }
 
         /// Fully resolved configuration where each value records the layer that supplied it.
-        #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+        #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+        #[serde(default)]
         pub struct ResolvedConfig {
             $(pub $name: Sourced<Option<$ty>>,)*
             pub env: BTreeMap<String, Sourced<ResolvedEnv>>,
@@ -364,6 +408,7 @@ config_fields! {
     gamescope: GamescopeSpec,
     mangohud: MangoHudSpec,
     gamemode: bool,
+    sandbox: SandboxSpec,
     gpu_preference: GpuSelector,
     power_profile: PowerProfile,
     inhibit_sleep: bool,

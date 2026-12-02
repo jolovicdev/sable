@@ -463,3 +463,184 @@ async fn tool_sessions_keep_their_kind() {
     assert_eq!(play.unwrap().kind, SessionKind::Game);
     assert!("tool:".parse::<SessionKind>().is_err());
 }
+
+#[tokio::test]
+async fn metadata_and_achievements_round_trip() {
+    let (_dir, db) = temp_db();
+    let game = sample_game("Hollow Knight");
+    let gid = game.id;
+    let meta = GameMetadata {
+        game_id: gid,
+        summary: Some("Forge your own path in Hallownest.".into()),
+        developers: vec!["Team Cherry".into()],
+        publishers: vec!["Team Cherry".into()],
+        genres: vec!["Action".into(), "Indie".into()],
+        metacritic_score: Some(87),
+        protondb_tier: Some("platinum".into()),
+        protondb_confidence: Some("strong".into()),
+        steam_deck_status: Some("verified".into()),
+        steam_appid: Some("367520".into()),
+        source: "steam".into(),
+        updated_at: 1_700_001_000,
+    };
+    let achs = vec![
+        Achievement {
+            game_id: gid,
+            provider: "steam_local".into(),
+            external_id: "FIRST_CHARM".into(),
+            name: "Charmed".into(),
+            description: Some("Acquire your first Charm".into()),
+            icon_url: Some("https://cdn.example/charmed.jpg".into()),
+            unlocked: true,
+            unlocked_at: Some(1_700_000_500),
+            rarity_percent: Some(72.5),
+            hidden: false,
+        },
+        Achievement {
+            game_id: gid,
+            provider: "steam_local".into(),
+            external_id: "STEEL_SOUL".into(),
+            name: "Steel Soul".into(),
+            description: Some("Finish in Steel Soul mode".into()),
+            icon_url: None,
+            unlocked: false,
+            unlocked_at: None,
+            rarity_percent: Some(3.25),
+            hidden: true,
+        },
+    ];
+    let m2 = meta.clone();
+    let a2 = achs.clone();
+    db.write(move |tx| {
+        games::insert(tx, &game)?;
+        metadata::upsert(tx, &m2)?;
+        achievements::replace_for_provider(tx, gid, "steam_local", &a2)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let (got_meta, tiers, got_achs, counts) = db
+        .read(move |c| {
+            Ok((
+                metadata::get(c, gid)?,
+                metadata::list_all_tiers(c)?,
+                achievements::list_for_game(c, gid)?,
+                achievements::counts_by_game(c)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(got_meta.as_ref(), Some(&meta));
+    assert_eq!(tiers.get(&gid).map(String::as_str), Some("platinum"));
+    assert_eq!(got_achs.len(), 2);
+    assert_eq!(got_achs[0].external_id, "FIRST_CHARM");
+    assert_eq!(counts.get(&gid), Some(&(1, 2)));
+
+    db.write(move |tx| {
+        assert!(metadata::delete(tx, gid)?);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(
+        db.read(move |c| metadata::get(c, gid))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn replace_for_provider_preserves_unlocks_and_ignores_empty() {
+    let (_dir, db) = temp_db();
+    let game = sample_game("Celeste");
+    let gid = game.id;
+    let initial = vec![
+        Achievement {
+            game_id: gid,
+            provider: "steam".into(),
+            external_id: "FIRST".into(),
+            name: "First Chapter".into(),
+            description: Some("Complete Chapter 1".into()),
+            icon_url: Some("https://cdn/1.png".into()),
+            unlocked: true,
+            unlocked_at: Some(1_700_000_100),
+            rarity_percent: Some(68.5),
+            hidden: false,
+        },
+        Achievement {
+            game_id: gid,
+            provider: "steam".into(),
+            external_id: "OLD".into(),
+            name: "Deprecated".into(),
+            description: None,
+            icon_url: None,
+            unlocked: false,
+            unlocked_at: None,
+            rarity_percent: None,
+            hidden: false,
+        },
+    ];
+    db.write(move |tx| {
+        games::insert(tx, &game)?;
+        achievements::replace_for_provider(tx, gid, "steam", &initial)
+    })
+    .await
+    .unwrap();
+
+    // Empty sync must not wipe existing achievements.
+    db.write(move |tx| achievements::replace_for_provider(tx, gid, "steam", &[]))
+        .await
+        .unwrap();
+    let after_empty = db
+        .read(move |c| achievements::list_for_game(c, gid))
+        .await
+        .unwrap();
+    assert_eq!(after_empty.len(), 2);
+
+    // Partial update preserves prior unlock/timestamp/rarity while pruning removed IDs and adding new ones.
+    let updated = vec![
+        Achievement {
+            game_id: gid,
+            provider: "steam".into(),
+            external_id: "FIRST".into(),
+            name: "First Chapter (Updated)".into(),
+            description: None,
+            icon_url: None,
+            unlocked: false,
+            unlocked_at: None,
+            rarity_percent: None,
+            hidden: false,
+        },
+        Achievement {
+            game_id: gid,
+            provider: "steam".into(),
+            external_id: "NEW".into(),
+            name: "Summit".into(),
+            description: Some("Reach the summit".into()),
+            icon_url: None,
+            unlocked: false,
+            unlocked_at: None,
+            rarity_percent: Some(25.0),
+            hidden: false,
+        },
+    ];
+    db.write(move |tx| achievements::replace_for_provider(tx, gid, "steam", &updated))
+        .await
+        .unwrap();
+    let got = db
+        .read(move |c| achievements::list_for_game(c, gid))
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 2);
+    let first = got.iter().find(|a| a.external_id == "FIRST").unwrap();
+    assert!(first.unlocked);
+    assert_eq!(first.unlocked_at, Some(1_700_000_100));
+    assert_eq!(first.rarity_percent, Some(68.5));
+    assert_eq!(first.name, "First Chapter (Updated)");
+    assert_eq!(first.description.as_deref(), Some("Complete Chapter 1"));
+    assert_eq!(first.icon_url.as_deref(), Some("https://cdn/1.png"));
+    assert!(got.iter().any(|a| a.external_id == "NEW"));
+    assert!(!got.iter().any(|a| a.external_id == "OLD"));
+}

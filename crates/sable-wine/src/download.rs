@@ -32,6 +32,16 @@ pub type ProgressFn<'a> = &'a (dyn Fn(u64, Option<u64>) + Send + Sync);
 pub fn http_client() -> Result<reqwest::Client, SableError> {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(SableError::network)
+}
+
+pub fn api_http_client() -> Result<reqwest::Client, SableError> {
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(SableError::network)
 }

@@ -198,6 +198,31 @@ typed_calls! {
     fn emulators() -> Vec<EmulatorSummary> = Request::ListEmulators => Emulators;
     fn import(sources: Vec<ImportSource>) -> ImportSummary = Request::Import(sources) => Imported;
     fn install(request: InstallRequest) -> String = Request::Install(request) => Task;
+    fn search_artwork(query: String, kind: sable_core::records::MediaKind, steam_appid: Option<String>) -> Vec<ArtworkCandidate> = Request::SearchArtwork { query, kind, steam_appid } => ArtworkCandidates;
+    fn list_services() -> Vec<ServiceStatus> = Request::ListServices => Services;
+}
+
+impl Client {
+    pub async fn set_media(
+        &self,
+        game: GameRef,
+        kind: sable_core::records::MediaKind,
+        input: MediaInput,
+    ) -> Result<(), ClientError> {
+        self.ack(Request::SetMedia { game, kind, input }).await
+    }
+
+    pub async fn refresh_metadata(&self, game: Option<GameRef>) -> Result<(), ClientError> {
+        self.ack(Request::RefreshMetadata { game }).await
+    }
+
+    pub async fn sync_achievements(&self, game: Option<GameRef>) -> Result<(), ClientError> {
+        self.ack(Request::SyncAchievements { game }).await
+    }
+
+    pub async fn service_logout(&self, service: String) -> Result<(), ClientError> {
+        self.ack(Request::ServiceLogout { service }).await
+    }
 }
 
 fn daemon_binary() -> Utf8PathBuf {

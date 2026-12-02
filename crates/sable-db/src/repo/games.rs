@@ -65,6 +65,16 @@ pub fn set_favorite(conn: &Connection, id: GameId, favorite: bool, now: i64) -> 
     Ok(conn.execute(sql, params![id.to_string(), favorite, now])? == 1)
 }
 
+pub fn set_release_year_if_unset(
+    conn: &Connection,
+    id: GameId,
+    year: i32,
+    updated_at: i64,
+) -> Result<bool> {
+    let sql = "UPDATE games SET release_year = ?2, updated_at = ?3 WHERE id = ?1 AND release_year IS NULL";
+    Ok(conn.execute(sql, params![id.to_string(), year, updated_at])? == 1)
+}
+
 /// `base` if unused, otherwise `base-2`, `base-3`, ...
 pub fn unique_slug(conn: &Connection, base: &str) -> Result<String> {
     let mut stmt = conn.prepare_cached("SELECT 1 FROM games WHERE slug = ?1")?;
