@@ -57,11 +57,11 @@ pub fn root(app: &App) -> Element<'_, Message> {
     };
 
     let base: Element<'_, Message> = if app.mode == Mode::Deck {
-        column![
-            container(base).height(Fill),
-            crate::panel_view::hint_bar(app)
-        ]
-        .into()
+        let mut deck_col = column![container(base).height(Fill)];
+        if let Some(banner) = deck::deck_status_banner(app) {
+            deck_col = deck_col.push(banner);
+        }
+        deck_col.push(crate::panel_view::hint_bar(app)).into()
     } else {
         base
     };

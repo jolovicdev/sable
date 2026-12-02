@@ -907,7 +907,12 @@ fn wizard_import_clears_progress_closes_on_success_and_reports_errors() {
     );
     assert_eq!(app.wizard.progress.as_deref(), Some("Importing"));
 
-    let _ = update(&mut app, Message::Imported(Err("steam not found".into())));
+    let first_token = app.wizard.import_token;
+    assert!(first_token.is_some());
+    let _ = update(
+        &mut app,
+        Message::Imported(first_token, Err("steam not found".into())),
+    );
     assert!(app.wizard.progress.is_none());
     assert!(app.wizard.open);
     assert_eq!(app.wizard.error.as_deref(), Some("steam not found"));
@@ -918,15 +923,20 @@ fn wizard_import_clears_progress_closes_on_success_and_reports_errors() {
     );
     assert_eq!(app.wizard.progress.as_deref(), Some("Importing"));
     assert!(app.wizard.error.is_none());
+    let second_token = app.wizard.import_token;
+    assert_ne!(second_token, first_token);
 
     let _ = update(
         &mut app,
-        Message::Imported(Ok(ImportSummary {
-            added: vec!["hades".into()],
-            updated: 1,
-            unchanged: 0,
-            warnings: vec![],
-        })),
+        Message::Imported(
+            second_token,
+            Ok(ImportSummary {
+                added: vec!["hades".into()],
+                updated: 1,
+                unchanged: 0,
+                warnings: vec![],
+            }),
+        ),
     );
     assert!(app.wizard.progress.is_none());
     assert!(!app.wizard.open);
@@ -1371,5 +1381,176 @@ fn ui_bugfix_regressions() {
     let search_task = update(&mut app, Message::Artwork(ArtworkMsg::Search));
     assert!(search_task.units() > 0);
 
+    let _ = std::fs::remove_file(sock);
+}
+
+#[test]
+fn background_import_does_not_close_unrelated_add_game_wizard() {
+    use sable_ipc::{ImportSource, ImportSummary};
+    use sable_ui::panels::{WizardField, WizardKind, WizardMsg};
+
+    let mut app = App::new(Mode::Grid);
+    let (client, _rt, sock) = dummy_client();
+    app.client = Some(client);
+
+    // Trigger a background ImportAll from Stores, then open the Add Game wizard and fill it in.
+    let _ = update(&mut app, Message::ImportAll);
+    let _ = update(&mut app, Message::Wizard(WizardMsg::Open));
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Choose(WizardKind::AddLocal)),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Field(WizardField::Title, "My Local Game".into())),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Field(
+            WizardField::Path,
+            "/games/my-game/run.sh".into(),
+        )),
+    );
+
+    // Background import completes (token = None): must NOT close or mutate the open wizard.
+    let _ = update(
+        &mut app,
+        Message::Imported(
+            None,
+            Ok(ImportSummary {
+                added: vec!["steam-game".into()],
+                updated: 0,
+                unchanged: 0,
+                warnings: vec![],
+            }),
+        ),
+    );
+    assert!(app.wizard.open, "background import closed unrelated wizard");
+    assert_eq!(app.wizard.kind, WizardKind::AddLocal);
+    assert_eq!(app.wizard.title, "My Local Game");
+    assert_eq!(app.wizard.path, "/games/my-game/run.sh");
+    assert!(app.wizard.error.is_none());
+
+    // Background import failure must NOT inject an error into the unrelated Add Game wizard.
+    let _ = update(
+        &mut app,
+        Message::Imported(None, Err("heroic not installed".into())),
+    );
+    assert!(app.wizard.open);
+    assert!(app.wizard.error.is_none());
+    assert_eq!(app.notice, Some(("heroic not installed".into(), true)));
+
+    // Starting a wizard import then switching away to AddLocal invalidates its token.
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Choose(WizardKind::Import)),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Import(ImportSource::Steam)),
+    );
+    let stale_token = app.wizard.import_token;
+    assert!(stale_token.is_some());
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Choose(WizardKind::AddLocal)),
+    );
+    assert!(app.wizard.import_token.is_none());
+    let _ = update(
+        &mut app,
+        Message::Imported(
+            stale_token,
+            Ok(ImportSummary {
+                added: vec![],
+                updated: 1,
+                unchanged: 0,
+                warnings: vec![],
+            }),
+        ),
+    );
+    assert!(app.wizard.open, "stale wizard import closed AddLocal step");
+    let _ = std::fs::remove_file(sock);
+}
+
+#[test]
+fn global_settings_saved_merges_external_cli_changes_and_preserves_unsaved_home() {
+    use sable_core::ConfigPatch;
+    use sable_ui::app::GlobalEdit;
+
+    let mut app = App::new(Mode::Grid);
+    let (client, _rt, sock) = dummy_client();
+    app.client = Some(client);
+
+    // Load initial global config with runtime A and sandbox_home /a.
+    let initial = ConfigPatch {
+        runtime_id: Some("wine-old".into()),
+        sandbox_home: Some("/a".into()),
+        ..ConfigPatch::default()
+    };
+    let _ = update(
+        &mut app,
+        Message::GlobalLoaded(Ok(Box::new((Some(initial), vec![])))),
+    );
+    assert_eq!(app.global_settings.sandbox_home, "/a");
+
+    // User edits GameMode while typing an unsaved sandbox_home draft.
+    let _ = update(
+        &mut app,
+        Message::GlobalEdit(GlobalEdit::SandboxHomeField("/draft".into())),
+    );
+    let task = update(&mut app, Message::GlobalEdit(GlobalEdit::GameMode(true)));
+    assert!(task.units() > 0);
+
+    // Daemon responds to PatchConfig with the merged server config (including CLI's runtime_id = wine-new).
+    let merged = ConfigPatch {
+        runtime_id: Some("wine-new".into()),
+        gamemode: Some(true),
+        sandbox_home: Some("/a".into()),
+        ..ConfigPatch::default()
+    };
+    let _ = update(&mut app, Message::GlobalSaved(Ok(Some(Box::new(merged)))));
+    assert_eq!(
+        app.global_settings.patch.runtime_id.as_deref(),
+        Some("wine-new")
+    );
+    assert_eq!(app.global_settings.patch.gamemode, Some(true));
+    assert_eq!(app.global_settings.sandbox_home, "/draft");
+    let _ = std::fs::remove_file(sock);
+}
+
+#[test]
+fn library_changed_events_coalesce_while_games_refresh_is_in_flight() {
+    let mut app = App::new(Mode::Grid);
+    let (client, _rt, sock) = dummy_client();
+    app.client = Some(client);
+
+    // First LibraryChanged dispatches a list_games task.
+    let first = update(
+        &mut app,
+        Message::Link(Link::Event(Box::new(Event::LibraryChanged { game: None }))),
+    );
+    assert!(first.units() > 0);
+
+    // Subsequent events arriving while in flight coalesce into zero immediate tasks.
+    for _ in 0..50 {
+        let coalesced = update(
+            &mut app,
+            Message::Link(Link::Event(Box::new(Event::LibraryChanged { game: None }))),
+        );
+        assert_eq!(coalesced.units(), 0);
+    }
+
+    // Completing the first refresh schedules exactly one trailing refresh for the coalesced events.
+    let trailing = update(&mut app, Message::Games(Ok(vec![game("Celeste", None)])));
+    assert!(trailing.units() > 0);
+
+    // Completing the trailing refresh with no new events schedules no further list_games call.
+    let idle = update(&mut app, Message::Games(Ok(vec![game("Celeste", None)])));
+    assert_eq!(idle.units(), 0);
+
+    // DismissNotice clears an active notice.
+    app.notice = Some(("wine missing".into(), true));
+    let _ = update(&mut app, Message::DismissNotice);
+    assert!(app.notice.is_none());
     let _ = std::fs::remove_file(sock);
 }

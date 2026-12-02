@@ -7,14 +7,18 @@ mod common;
 
 use camino::Utf8PathBuf;
 use common::Env;
+use sable_core::ConfigPatch;
+use sable_core::config::{MangoHudSpec, SandboxPatch};
 use sable_core::records::MediaKind;
-use sable_ipc::{AddLocalGame, MediaInput, Request};
+use sable_ipc::{AddLocalGame, ConfigScopeRef, MediaInput, Request, Response};
 use wiremock::matchers::{path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Minimal valid 1x1 RGB PNGs with two distinct colors so processed hashes differ.
 fn png_red() -> Vec<u8> {
+    // 1x1 #FF0000 PNG
     let mut img = Vec::new();
+    // Standard valid 1x1 PNG encoded with pure zlib (deflate stored block for 4 bytes: filter=0, R, G, B).
     fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         out.extend_from_slice(tag);
@@ -298,6 +302,61 @@ async fn steam_account_switch_clears_previous_account_achievement_unlocks() {
     assert_eq!(detail_b.achievements.len(), 1);
     assert!(!detail_b.achievements[0].unlocked);
     assert_eq!(detail_b.achievements[0].unlocked_at, None);
+}
+
+#[tokio::test]
+async fn patch_config_preserves_concurrent_edits_to_other_fields() {
+    let mut env = Env::new();
+    env.start_daemon();
+    let client = env.client().await;
+
+    // Simulate CLI setting runtime_id and mangohud.fps_limit in Global config.
+    client
+        .ack(Request::SetConfig {
+            scope: ConfigScopeRef::Global,
+            patch: ConfigPatch {
+                runtime_id: Some("ge-proton-9-20".into()),
+                mangohud: Some(MangoHudSpec {
+                    enabled: false,
+                    preset: Some(2),
+                    metrics: vec!["fps".into()],
+                    fps_limit: Some(60),
+                }),
+                ..ConfigPatch::default()
+            },
+        })
+        .await
+        .unwrap();
+
+    // Simulate UI toggling GameMode, MangoHud enabled, and sandbox.enabled via PatchConfig
+    // without knowing about the concurrent CLI runtime_id edit.
+    let Response::Config(Some(updated)) = client
+        .call(Request::PatchConfig {
+            scope: ConfigScopeRef::Global,
+            set: ConfigPatch {
+                gamemode: Some(true),
+                ..ConfigPatch::default()
+            },
+            clear: vec![],
+            sandbox: Some(SandboxPatch {
+                enabled: Some(true),
+                ..SandboxPatch::default()
+            }),
+            mangohud_enabled: Some(true),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Response::Config(Some(_))");
+    };
+
+    assert_eq!(updated.runtime_id.as_deref(), Some("ge-proton-9-20"));
+    assert_eq!(updated.gamemode, Some(true));
+    assert_eq!(updated.sandbox.as_ref().map(|s| s.enabled), Some(true));
+    let mh = updated.mangohud.expect("mangohud preserved");
+    assert!(mh.enabled);
+    assert_eq!(mh.fps_limit, Some(60));
+    assert_eq!(mh.preset, Some(2));
 }
 
 #[tokio::test]

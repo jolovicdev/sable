@@ -276,6 +276,42 @@ async fn handle(daemon: &Arc<Daemon>, request: Request) -> Result<Response, Sabl
             daemon.emit(Event::LibraryChanged { game: None });
             Response::Ack
         }
+        Request::PatchConfig {
+            scope,
+            set,
+            clear,
+            sandbox,
+            mangohud_enabled,
+        } => {
+            let scope = resolve_scope(daemon, &scope).await?;
+            let now = sable_core::time::unix_now();
+            let updated = daemon
+                .db
+                .write(move |tx| {
+                    let mut current = config_layers::get(tx, &scope)?.unwrap_or_default();
+                    for field in &clear {
+                        current.clear(field);
+                    }
+                    current.merge_from(&set);
+                    if let Some(sb_patch) = &sandbox {
+                        current
+                            .sandbox
+                            .get_or_insert_with(Default::default)
+                            .apply_patch(sb_patch);
+                    }
+                    if let Some(enabled) = mangohud_enabled {
+                        current
+                            .mangohud
+                            .get_or_insert_with(Default::default)
+                            .enabled = enabled;
+                    }
+                    config_layers::put(tx, &scope, &current, now)?;
+                    Ok((!current.is_empty()).then_some(current))
+                })
+                .await?;
+            daemon.emit(Event::LibraryChanged { game: None });
+            Response::Config(updated)
+        }
         Request::ResolveConfig { game, target } => {
             let game = daemon.find_game(&game).await?;
             let gid = game.id;
