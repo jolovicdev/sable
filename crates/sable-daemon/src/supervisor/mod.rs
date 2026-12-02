@@ -613,12 +613,27 @@ fn shim_alive(pid: i32, session: SessionId) -> bool {
         .unwrap_or(false)
 }
 
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 async fn supervise(
     daemon: &Arc<Daemon>,
     live: &Arc<LiveSession>,
     reader: OwnedReadHalf,
     shim: &SpawnedShim,
 ) -> Outcome {
+    let _ach_watcher = AbortOnDrop(
+        live.kind
+            .is_game()
+            .then(|| crate::achievements::spawn_session_watcher(daemon.clone(), live.game.clone())),
+    );
     let mut reader = Some(reader);
     let emptied = shim.cgroup_dir.clone().map(watch_cgroup_empty);
     let (result_path, control_path) = (
@@ -675,6 +690,7 @@ async fn finalize(daemon: &Arc<Daemon>, live: &Arc<LiveSession>, outcome: Outcom
         }
         take_snapshot(daemon, live, cfg, SnapshotTrigger::PostExit).await;
         sync_cloud(daemon, live, SnapshotTrigger::PostExit).await;
+        crate::achievements::spawn_post_exit_sync(daemon.clone(), live.game.slug.clone());
     }
     leases::release(live.id).await;
     let drain_ms = config
