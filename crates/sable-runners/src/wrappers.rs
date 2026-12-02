@@ -10,6 +10,7 @@ pub struct Tools {
     pub gamescope: Option<camino::Utf8PathBuf>,
     pub mangohud: Option<camino::Utf8PathBuf>,
     pub gamemoderun: Option<camino::Utf8PathBuf>,
+    pub bwrap: Option<camino::Utf8PathBuf>,
 }
 
 impl Tools {
@@ -18,6 +19,7 @@ impl Tools {
             gamescope: sable_wine::which("gamescope"),
             mangohud: sable_wine::which("mangohud"),
             gamemoderun: sable_wine::which("gamemoderun"),
+            bwrap: sable_wine::which("bwrap"),
         }
     }
 }
@@ -81,15 +83,14 @@ pub fn mangohud_config(spec: &MangoHudSpec) -> String {
     text
 }
 
-/// Applies the configured wrappers. Returns the MangoHud config file to write, if any.
+/// Applies display wrappers (`gamescope`, `mangohud`) around a game command.
+/// Returns the MangoHud config file to write, if any.
 ///
-/// Order from the outside in: `gamemoderun`, `gamescope ... --`, `mangohud`, game.
 /// Under gamescope MangoHud runs as `--mangoapp` instead of an injected layer.
-pub fn apply(
+pub fn apply_display(
     mut spec: ResolvedLaunchSpec,
     gamescope: Option<&GamescopeSpec>,
     mangohud: Option<&MangoHudSpec>,
-    gamemode: bool,
     tools: &Tools,
     session_dir: &Utf8Path,
 ) -> (ResolvedLaunchSpec, Option<(camino::Utf8PathBuf, String)>) {
@@ -111,10 +112,35 @@ pub fn apply(
     if let (Some(gs), Some(bin)) = (gamescope, &tools.gamescope) {
         spec = spec.wrap(bin.as_str(), gamescope_args(gs, mangohud.is_some()));
     }
+    (spec, config_file)
+}
+
+/// Applies `gamemoderun` around the outermost launch command when enabled and installed.
+pub fn apply_gamemode(
+    mut spec: ResolvedLaunchSpec,
+    gamemode: bool,
+    tools: &Tools,
+) -> ResolvedLaunchSpec {
     if gamemode && let Some(bin) = &tools.gamemoderun {
         spec = spec.wrap(bin.as_str(), Vec::new());
     }
-    (spec, config_file)
+    spec
+}
+
+/// Applies the configured wrappers. Returns the MangoHud config file to write, if any.
+///
+/// Order from the outside in: `gamemoderun`, `gamescope ... --`, `mangohud`, game.
+/// Under gamescope MangoHud runs as `--mangoapp` instead of an injected layer.
+pub fn apply(
+    spec: ResolvedLaunchSpec,
+    gamescope: Option<&GamescopeSpec>,
+    mangohud: Option<&MangoHudSpec>,
+    gamemode: bool,
+    tools: &Tools,
+    session_dir: &Utf8Path,
+) -> (ResolvedLaunchSpec, Option<(camino::Utf8PathBuf, String)>) {
+    let (spec, config_file) = apply_display(spec, gamescope, mangohud, tools, session_dir);
+    (apply_gamemode(spec, gamemode, tools), config_file)
 }
 
 #[cfg(test)]
@@ -127,6 +153,7 @@ mod tests {
             gamescope: Some("/usr/bin/gamescope".into()),
             mangohud: Some("/usr/bin/mangohud".into()),
             gamemoderun: Some("/usr/bin/gamemoderun".into()),
+            ..Tools::default()
         };
         let gs = GamescopeSpec {
             output_width: Some(2560),

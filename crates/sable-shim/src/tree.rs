@@ -179,7 +179,14 @@ mod tests {
         let pid = child.id() as i32;
         assert!(descendants(me).contains(&pid));
         assert!(is_live(pid));
-        let proc_info = inspect(pid).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let proc_info = loop {
+            let info = inspect(pid).unwrap();
+            if info.argv0 == "sleep" || std::time::Instant::now() >= deadline {
+                break info;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         assert_eq!(proc_info.argv0, "sleep");
         child.kill().unwrap();
         child.wait().unwrap();

@@ -237,3 +237,20 @@ fn output_without_newlines_keeps_memory_bounded() {
             .any(|l| l.len() == 4096 && l.bytes().all(|b| b == b'a'))
     );
 }
+
+#[test]
+fn reap_mode_waits_for_orphaned_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("orphan-done");
+    let script = format!("(sleep 0.25; touch '{}') & exit 7", marker.display());
+    let status = Command::new(env!("CARGO_BIN_EXE_sable-shim"))
+        .args(["--reap", "--", "/bin/sh", "-c", &script])
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(7));
+    assert!(
+        marker.exists(),
+        "--reap exited before orphaned child finished"
+    );
+}

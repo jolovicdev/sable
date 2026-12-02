@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod gpu;
 pub mod launch;
 pub mod manifest;
+pub mod sandbox;
 pub mod wrappers;
 
 pub use launch::{

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use sable_core::config::WineArch;
+use sable_core::config::{ConfigSource, WineArch};
 use sable_core::{
     Game, LaunchTarget, ResolvedConfig, ResolvedLaunchSpec, RunnerKind, SableError, WineTool,
 };
@@ -15,6 +15,7 @@ use sable_wine::umu::UmuDatabase;
 
 use crate::gpu::{self, GpuInfo};
 use crate::manifest::EmulatorRegistry;
+use crate::sandbox::{self, SandboxMode, SandboxMountContext};
 use crate::wrappers::{self, Tools};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +33,7 @@ pub struct PreparedLaunch {
     pub temp_files: Vec<(Utf8PathBuf, String)>,
     pub prefix: Option<Utf8PathBuf>,
     pub runtime_id: Option<String>,
+    pub effective_home: Option<Utf8PathBuf>,
 }
 
 pub struct RunnerContext<'a> {
@@ -47,6 +49,23 @@ pub struct RunnerContext<'a> {
     pub session_dir: &'a Utf8Path,
     pub data_dir: &'a Utf8Path,
     pub source: Option<(&'a str, &'a str)>,
+    pub reaper: Option<&'a Utf8Path>,
+}
+
+/// Returns `"flatpak"` when `runner` resolves to a Flatpak invocation, or `""` otherwise.
+pub fn effective_sandbox_program(
+    runner: &RunnerKind,
+    emulators: &EmulatorRegistry,
+    home: &Utf8Path,
+) -> &'static str {
+    match runner {
+        RunnerKind::Flatpak => "flatpak",
+        RunnerKind::Emulator(id) => match emulators.get(id).and_then(|m| m.locate(home)) {
+            Some(crate::manifest::Installation::Flatpak(_)) => "flatpak",
+            _ => "",
+        },
+        _ => "",
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,25 +198,75 @@ fn apply_wine(spec: &mut ResolvedLaunchSpec, cmd: &WineCommand) -> KillCommand {
     }
 }
 
+/// Resolves the per-game isolated home directory from `sandbox_home` and `data_dir`.
+pub fn resolve_sandbox_home(
+    config: &ResolvedConfig,
+    data_dir: &Utf8Path,
+    slug: &str,
+) -> Utf8PathBuf {
+    match &config.sandbox_home.value {
+        Some(p) if config.sandbox_home.source < ConfigSource::Game => p.join(slug),
+        Some(p) => p.clone(),
+        None => sandbox::default_sandbox_home(data_dir, slug),
+    }
+}
+
+fn resolve_sandbox_target(
+    game: &Game,
+    program: &str,
+    config: &ResolvedConfig,
+    data_dir: &Utf8Path,
+) -> Result<(SandboxMode, Option<Utf8PathBuf>), SableError> {
+    let mode = match &config.sandbox.value {
+        Some(sandbox_spec) => sandbox::check_compatibility(
+            &game.runner_kind,
+            program,
+            sandbox_spec,
+            config.sandbox.source,
+        )?,
+        None => SandboxMode::Disabled,
+    };
+    let home = match mode {
+        SandboxMode::Bwrap => config
+            .sandbox
+            .value
+            .as_ref()
+            .filter(|s| s.isolate_home)
+            .map(|_| resolve_sandbox_home(config, data_dir, &game.slug)),
+        SandboxMode::HomeOnly => Some(resolve_sandbox_home(config, data_dir, &game.slug)),
+        SandboxMode::Disabled | SandboxMode::Bypass => (config.sandbox_home.source
+            >= ConfigSource::Game)
+            .then(|| config.sandbox_home.value.clone())
+            .flatten(),
+    };
+    Ok((mode, home))
+}
+
+fn apply_sandbox_home(spec: &mut ResolvedLaunchSpec, home: &Utf8Path) -> Result<(), SableError> {
+    std::fs::create_dir_all(home)?;
+    spec.set_env("HOME", home.as_str());
+    for (var, sub) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_STATE_HOME", ".local/state"),
+    ] {
+        spec.set_env(var, home.join(sub).as_str());
+    }
+    Ok(())
+}
+
 fn host_spec(
     program: &str,
     working_dir: Utf8PathBuf,
     config: &ResolvedConfig,
     ctx: &RunnerContext<'_>,
+    sandbox_home: Option<&Utf8Path>,
 ) -> Result<ResolvedLaunchSpec, SableError> {
     let mut spec = ResolvedLaunchSpec::new(program, working_dir);
     spec.env = config.apply_env(|k| ctx.host_env.get(k).map(String::as_str));
-    if let Some(home) = &config.sandbox_home.value {
-        std::fs::create_dir_all(home)?;
-        spec.set_env("HOME", home.as_str());
-        for (var, sub) in [
-            ("XDG_CONFIG_HOME", ".config"),
-            ("XDG_DATA_HOME", ".local/share"),
-            ("XDG_CACHE_HOME", ".cache"),
-            ("XDG_STATE_HOME", ".local/state"),
-        ] {
-            spec.set_env(var, home.join(sub).as_str());
-        }
+    if let Some(home) = sandbox_home {
+        apply_sandbox_home(&mut spec, home)?;
     }
     if let Some(locale) = &config.locale_override.value {
         spec.set_env("LC_ALL", locale.clone());
@@ -247,11 +316,7 @@ fn wine_command(
         game_id: &game_id,
         store,
         verb: verb.unwrap_or(PrefixVerb::WaitForExitAndRun),
-        umu_folders: config
-            .sandbox_home
-            .value
-            .as_ref()
-            .map(|_| ctx.data_dir.join("umu")),
+        umu_folders: None,
     }
     .command(&req))
 }
@@ -270,6 +335,8 @@ pub fn prepare_tool(
         });
     }
     tool.validate()?;
+    let (sandbox_mode, effective_sandbox_home) =
+        resolve_sandbox_target(game, "", &config, ctx.data_dir)?;
     let (exe, args, working_dir) = match tool {
         WineTool::Winecfg => ("winecfg".into(), Vec::new(), plan.prefix.clone()),
         WineTool::Regedit => ("regedit".into(), Vec::new(), plan.prefix.clone()),
@@ -291,9 +358,21 @@ pub fn prepare_tool(
                 .unwrap_or_else(|| plan.prefix.clone()),
         ),
     };
-    let mut spec = host_spec(exe.as_str(), working_dir, &config, ctx)?;
+    let non_bwrap_home = effective_sandbox_home
+        .as_deref()
+        .filter(|_| sandbox_mode != SandboxMode::Bwrap);
+    let mut spec = host_spec(
+        exe.as_str(),
+        working_dir.clone(),
+        &config,
+        ctx,
+        non_bwrap_home,
+    )?;
     let cmd = wine_command(game, &config, ctx, plan, Some(verb), &exe, &args)?;
     let drain_kill = apply_wine(&mut spec, &cmd);
+    if game.runner_kind == RunnerKind::ProtonUmu && effective_sandbox_home.is_some() {
+        spec.set_env("UMU_FOLDERS_PATH", ctx.data_dir.join("umu").as_str());
+    }
     if game.runner_kind == RunnerKind::Wine && matches!(tool, WineTool::Winetricks { .. }) {
         let winetricks =
             sable_wine::which("winetricks").ok_or_else(|| SableError::RuntimeMissing {
@@ -304,12 +383,40 @@ pub fn prepare_tool(
         spec.set_env("WINE", plan.runtime.wine_binary().as_str());
         spec.set_env("WINESERVER", plan.runtime.wineserver_binary().as_str());
     }
+    if sandbox_mode == SandboxMode::Bwrap
+        && let Some(sandbox_spec) = &config.sandbox.value
+    {
+        let bwrap = ctx
+            .tools
+            .bwrap
+            .as_deref()
+            .ok_or_else(|| SableError::RuntimeMissing {
+                runtime: "bwrap (bubblewrap)".into(),
+            })?;
+        let save_paths = config.save_paths.value.as_deref().unwrap_or(&[]);
+        let mount_ctx = SandboxMountContext {
+            host_home: ctx.home,
+            sandbox_home: effective_sandbox_home.as_deref(),
+            host_env: ctx.host_env,
+            install_dir: game.install_dir.as_deref(),
+            working_dir: &working_dir,
+            executable: &exe,
+            prefix: Some(plan.prefix.as_path()),
+            runtime_dir: Some(plan.runtime.path.as_path()),
+            save_paths,
+            mangohud_conf: None,
+            ntsync: config.ntsync.value.unwrap_or(false),
+            reaper: ctx.reaper,
+        };
+        spec = sandbox::wrap_with_bwrap(bwrap, spec, sandbox_spec, &mount_ctx)?;
+    }
     Ok(PreparedLaunch {
         spec,
         drain_kill: Some(drain_kill),
         temp_files: Vec::new(),
         prefix: Some(plan.prefix.clone()),
         runtime_id: Some(plan.runtime.id.clone()),
+        effective_home: effective_sandbox_home,
         config,
     })
 }
@@ -323,7 +430,8 @@ pub fn prepare(
     verb: Option<PrefixVerb>,
 ) -> Result<PreparedLaunch, SableError> {
     let exe = target.resolved_executable(game.install_dir.as_deref());
-    let mut spec = host_spec(exe.as_str(), working_dir(game, target, &exe), &config, ctx)?;
+    let wdir = working_dir(game, target, &exe);
+    let mut spec = host_spec(exe.as_str(), wdir.clone(), &config, ctx, None)?;
     spec.args = target.args.clone();
     let mut drain_kill = None;
     if !matches!(game.runner_kind, RunnerKind::Steam | RunnerKind::Flatpak) && !exe.exists() {
@@ -379,6 +487,17 @@ pub fn prepare(
         }
     }
 
+    let (sandbox_mode, effective_sandbox_home) =
+        resolve_sandbox_target(game, &spec.program, &config, ctx.data_dir)?;
+    if game.runner_kind == RunnerKind::ProtonUmu && effective_sandbox_home.is_some() {
+        spec.set_env("UMU_FOLDERS_PATH", ctx.data_dir.join("umu").as_str());
+    }
+    if sandbox_mode != SandboxMode::Bwrap
+        && let Some(home) = &effective_sandbox_home
+    {
+        apply_sandbox_home(&mut spec, home)?;
+    }
+
     if let Some(selector) = &config.gpu_preference.value {
         let gpu = ctx
             .gpus
@@ -395,20 +514,48 @@ pub fn prepare(
         }
     }
 
-    let (spec, mangohud_file) = wrappers::apply(
+    let (mut spec, mangohud_file) = wrappers::apply_display(
         spec,
         config.gamescope.value.as_ref(),
         config.mangohud.value.as_ref(),
-        config.gamemode.value.unwrap_or(false),
         ctx.tools,
         ctx.session_dir,
     );
+    if sandbox_mode == SandboxMode::Bwrap
+        && let Some(sandbox_spec) = &config.sandbox.value
+    {
+        let bwrap = ctx
+            .tools
+            .bwrap
+            .as_deref()
+            .ok_or_else(|| SableError::RuntimeMissing {
+                runtime: "bwrap (bubblewrap)".into(),
+            })?;
+        let save_paths = config.save_paths.value.as_deref().unwrap_or(&[]);
+        let mount_ctx = SandboxMountContext {
+            host_home: ctx.home,
+            sandbox_home: effective_sandbox_home.as_deref(),
+            host_env: ctx.host_env,
+            install_dir: game.install_dir.as_deref(),
+            working_dir: &wdir,
+            executable: &exe,
+            prefix: prefix.map(|p| p.prefix.as_path()),
+            runtime_dir: prefix.map(|p| p.runtime.path.as_path()),
+            save_paths,
+            mangohud_conf: mangohud_file.as_ref().map(|(p, _)| p.as_path()),
+            ntsync: config.ntsync.value.unwrap_or(false),
+            reaper: ctx.reaper,
+        };
+        spec = sandbox::wrap_with_bwrap(bwrap, spec, sandbox_spec, &mount_ctx)?;
+    }
+    let spec = wrappers::apply_gamemode(spec, config.gamemode.value.unwrap_or(false), ctx.tools);
     Ok(PreparedLaunch {
         spec,
         drain_kill,
         temp_files: mangohud_file.into_iter().collect(),
         prefix: prefix.map(|p| p.prefix.clone()),
         runtime_id: prefix.map(|p| p.runtime.id.clone()),
+        effective_home: effective_sandbox_home,
         config,
     })
 }
