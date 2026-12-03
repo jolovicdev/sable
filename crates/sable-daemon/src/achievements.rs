@@ -145,15 +145,11 @@ pub async fn sync(daemon: &Daemon, game_ref: Option<&str>) -> Result<(), SableEr
                     dirs.push(install_dir.clone());
                 }
                 let prefix = if game.runner_kind.uses_wine() {
-                    daemon
-                        .resolve_config(&game, None)
-                        .await
-                        .ok()
-                        .map(|cfg| {
-                            cfg.prefix_path
-                                .value
-                                .unwrap_or_else(|| daemon.paths.prefixes().join(&game.slug))
-                        })
+                    daemon.resolve_config(&game, None).await.ok().map(|cfg| {
+                        cfg.prefix_path
+                            .value
+                            .unwrap_or_else(|| daemon.paths.prefixes().join(&game.slug))
+                    })
                 } else {
                     None
                 };
@@ -407,15 +403,11 @@ async fn resolve_gse_target(
     {
         return None;
     }
-    let prefix = daemon
-        .resolve_config(game, None)
-        .await
-        .ok()
-        .map(|cfg| {
-            cfg.prefix_path
-                .value
-                .unwrap_or_else(|| daemon.paths.prefixes().join(&game.slug))
-        })?;
+    let prefix = daemon.resolve_config(game, None).await.ok().map(|cfg| {
+        cfg.prefix_path
+            .value
+            .unwrap_or_else(|| daemon.paths.prefixes().join(&game.slug))
+    })?;
     Some((appid, dirs, prefix))
 }
 
@@ -438,10 +430,7 @@ fn gse_save_fingerprint(prefix: &Utf8Path, appid: &str) -> Vec<(Utf8PathBuf, Sys
     out
 }
 
-fn collect_newly_unlocked(
-    items: &[Achievement],
-    seen: &mut HashSet<String>,
-) -> Vec<Achievement> {
+fn collect_newly_unlocked(items: &[Achievement], seen: &mut HashSet<String>) -> Vec<Achievement> {
     let mut fresh = Vec::new();
     for ach in items {
         if ach.unlocked && seen.insert(ach.external_id.to_ascii_lowercase()) {
@@ -683,9 +672,7 @@ mod tests {
         let fp1 = gse_save_fingerprint(&prefix, "2638890");
         assert_eq!(fp1.len(), 1);
 
-        assert!(
-            std::fs::write(&file, r#"{"ACH_1":{"earned":true,"earned_time":123}}"#).is_ok()
-        );
+        assert!(std::fs::write(&file, r#"{"ACH_1":{"earned":true,"earned_time":123}}"#).is_ok());
         let fp2 = gse_save_fingerprint(&prefix, "2638890");
         assert_ne!(fp1, fp2);
     }

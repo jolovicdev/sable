@@ -201,26 +201,10 @@ pub fn check_compatibility_with_nested(
         return Ok(SandboxMode::Disabled);
     }
     let is_flatpak = program == "flatpak" || Utf8Path::new(program).file_name() == Some("flatpak");
-    let strict_opt = spec.isolate_network || spec.block_x11;
+    let _ = nested_bwrap_ok;
     match runner {
-        RunnerKind::LinuxNative | RunnerKind::Wine => Ok(SandboxMode::Bwrap),
-        RunnerKind::ProtonUmu => {
-            if nested_bwrap_ok {
-                return Ok(SandboxMode::Bwrap);
-            }
-            if source < ConfigSource::Game && !strict_opt {
-                tracing::warn!(
-                    "nested bubblewrap user namespaces are unavailable on this host; falling back to HOME isolation for Proton"
-                );
-                return Ok(SandboxMode::HomeOnly);
-            }
-            Err(SableError::Unsupported {
-                message: "Proton (umu-run) sandboxing requires nested Bubblewrap user namespaces, \
-                          which are blocked on this host (for example by Ubuntu's AppArmor \
-                          bwrap-userns-restrict profile). Use standalone Wine for Lockout or \
-                          allow nested user namespaces."
-                    .into(),
-            })
+        RunnerKind::LinuxNative | RunnerKind::Wine | RunnerKind::ProtonUmu => {
+            Ok(SandboxMode::Bwrap)
         }
         RunnerKind::Emulator(_) if !is_flatpak => Ok(SandboxMode::Bwrap),
         RunnerKind::Steam => {
@@ -1224,6 +1208,19 @@ pub fn wrap_with_bwrap(
         }
     }
     push_bind(&mut args, "--ro-bind-try", "/opt", "/opt");
+    push_bind(&mut args, "--ro-bind-try", "/nix", "/nix");
+    push_bind(
+        &mut args,
+        "--ro-bind-try",
+        "/run/opengl-driver",
+        "/run/opengl-driver",
+    );
+    push_bind(
+        &mut args,
+        "--ro-bind-try",
+        "/run/opengl-driver-32",
+        "/run/opengl-driver-32",
+    );
     for path in [
         "/etc/ld.so.cache",
         "/etc/ld.so.conf",
@@ -1264,6 +1261,9 @@ pub fn wrap_with_bwrap(
 
     if ctx.allow_audio {
         push_bind(&mut args, "--dev-bind-try", "/dev/snd", "/dev/snd");
+        for path in ["/etc/alsa", "/etc/pipewire", "/etc/pulse"] {
+            push_bind(&mut args, "--ro-bind-try", path, path);
+        }
     }
 
     // Expose gamepads while preventing keyboard and FIDO/U2F security-key exposure:
@@ -1572,6 +1572,27 @@ pub fn wrap_with_bwrap(
     }
     if let Some(file) = &single_file_bound {
         push_bind(&mut args, "--ro-bind", file.as_str(), file.as_str());
+    }
+    // When `read_only_game_dir` is enabled and the executable resides inside a writable
+    // mount (e.g. Inno Setup installs at `<install_dir>/prefix/drive_c/Games/...` where
+    // `prefix` RW sits on top of `install_dir` RO), lock the executable itself read-only
+    // while leaving sibling config/shader/save files writable.
+    if sandbox.read_only_game_dir
+        && single_file_bound.as_deref() != Some(norm_exe.as_path())
+        && !is_system_mounted(&norm_exe)
+        && !is_virtual_or_tmp_root(&norm_exe)
+        && !std::fs::symlink_metadata(norm_exe.as_std_path())
+            .is_ok_and(|m| m.file_type().is_symlink())
+        && is_regular_file(&norm_exe)
+    {
+        let deepest_is_rw = merged_mounts
+            .iter()
+            .rev()
+            .find(|(dir, _)| norm_exe.starts_with(dir))
+            .is_some_and(|(_, rw)| *rw);
+        if deepest_is_rw {
+            push_bind(&mut args, "--ro-bind", norm_exe.as_str(), norm_exe.as_str());
+        }
     }
 
     if let Some(pfx) = norm_prefix.as_deref() {

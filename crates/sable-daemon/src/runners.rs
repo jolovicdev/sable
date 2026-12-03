@@ -278,7 +278,11 @@ pub async fn prepare(
     config: ResolvedConfig,
 ) -> Result<PreparedLaunch, SableError> {
     let host = &daemon.runners;
+    let direct_proton_sandbox = game.runner_kind == RunnerKind::ProtonUmu
+        && config.sandbox.value.as_ref().is_some_and(|s| s.enabled)
+        && !host.tools.bwrap_nested.unwrap_or(true);
     if game.runner_kind == RunnerKind::ProtonUmu
+        && !direct_proton_sandbox
         && host.umu_run(&daemon.paths).is_none()
         && host
             .runtimes(&daemon.paths)

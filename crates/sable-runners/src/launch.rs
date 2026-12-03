@@ -8,7 +8,9 @@ use sable_core::config::{ConfigSource, WineArch};
 use sable_core::{
     Game, LaunchTarget, ResolvedConfig, ResolvedLaunchSpec, RunnerKind, SableError, WineTool,
 };
-use sable_wine::engine::{ProtonUmuEngine, WineCommand, WineRequest, WineStandaloneEngine};
+use sable_wine::engine::{
+    ProtonDirectEngine, ProtonUmuEngine, WineCommand, WineRequest, WineStandaloneEngine,
+};
 use sable_wine::prefix_lock::PrefixVerb;
 use sable_wine::runtime::{self, RuntimeInfo, RuntimeKind};
 use sable_wine::umu::UmuDatabase;
@@ -340,9 +342,6 @@ fn wine_command(
     if game.runner_kind != RunnerKind::ProtonUmu {
         return Ok(WineStandaloneEngine.command(&req));
     }
-    let umu_run = ctx.umu_run.ok_or_else(|| SableError::RuntimeMissing {
-        runtime: "umu-launcher".into(),
-    })?;
     let (store, found_id) = match ctx.source {
         Some((provider, ext)) => {
             let store = umu_store(provider);
@@ -351,6 +350,25 @@ fn wine_command(
         None => ("none", "umu-default".into()),
     };
     let game_id = game.umu_id.clone().unwrap_or(found_id);
+    let direct_proton = config.sandbox.value.as_ref().is_some_and(|s| s.enabled)
+        && !ctx.tools.bwrap_nested.unwrap_or(true);
+    if direct_proton {
+        tracing::info!(
+            game = %game.slug,
+            runtime = %plan.runtime.id,
+            "nested bwrap unavailable; running Proton directly inside single-level Bubblewrap"
+        );
+        sable_wine::engine::ensure_proton_pfx_link(&plan.prefix)?;
+        return Ok(ProtonDirectEngine {
+            game_id: &game_id,
+            install_dir: game.install_dir.as_deref(),
+            verb: verb.unwrap_or(PrefixVerb::WaitForExitAndRun),
+        }
+        .command(&req));
+    }
+    let umu_run = ctx.umu_run.ok_or_else(|| SableError::RuntimeMissing {
+        runtime: "umu-launcher".into(),
+    })?;
     Ok(ProtonUmuEngine {
         umu_run,
         game_id: &game_id,
@@ -375,13 +393,12 @@ pub fn prepare_tool(
         });
     }
     tool.validate()?;
-    let (sandbox_mode, effective_sandbox_home) = resolve_effective_home_with_nested(
-        game,
-        "",
-        &config,
-        ctx.data_dir,
-        ctx.tools.bwrap_nested.unwrap_or(true),
-    )?;
+    let nested_ok = ctx.tools.bwrap_nested.unwrap_or(true);
+    let (sandbox_mode, effective_sandbox_home) =
+        resolve_effective_home_with_nested(game, "", &config, ctx.data_dir, nested_ok)?;
+    let direct_proton = game.runner_kind == RunnerKind::ProtonUmu
+        && sandbox_mode == SandboxMode::Bwrap
+        && !nested_ok;
     let (exe, args, working_dir) = match tool {
         WineTool::Winecfg => ("winecfg".into(), Vec::new(), plan.prefix.clone()),
         WineTool::Regedit => ("regedit".into(), Vec::new(), plan.prefix.clone()),
@@ -415,13 +432,16 @@ pub fn prepare_tool(
     )?;
     let cmd = wine_command(game, &config, ctx, plan, Some(verb), &exe, &args)?;
     let drain_kill = apply_wine(&mut spec, &cmd, ctx.host_env);
-    let umu_folders = (game.runner_kind == RunnerKind::ProtonUmu).then(|| ctx.data_dir.join("umu"));
+    let umu_folders = (game.runner_kind == RunnerKind::ProtonUmu && !direct_proton)
+        .then(|| ctx.data_dir.join("umu"));
     if let Some(umu_dir) = &umu_folders
         && (effective_sandbox_home.is_some() || sandbox_mode == SandboxMode::Bwrap)
     {
         spec.set_env("UMU_FOLDERS_PATH", umu_dir.as_str());
     }
-    if game.runner_kind == RunnerKind::Wine && matches!(tool, WineTool::Winetricks { .. }) {
+    if (game.runner_kind == RunnerKind::Wine || direct_proton)
+        && matches!(tool, WineTool::Winetricks { .. })
+    {
         let winetricks =
             sable_wine::which("winetricks").ok_or_else(|| SableError::RuntimeMissing {
                 runtime: "winetricks".into(),
@@ -496,6 +516,11 @@ pub fn prepare(
         });
     }
 
+    let nested_ok = ctx.tools.bwrap_nested.unwrap_or(true);
+    let direct_proton = game.runner_kind == RunnerKind::ProtonUmu
+        && config.sandbox.value.as_ref().is_some_and(|s| s.enabled)
+        && !nested_ok;
+
     match &game.runner_kind {
         RunnerKind::LinuxNative => {}
         RunnerKind::ProtonUmu | RunnerKind::Wine => {
@@ -543,14 +568,10 @@ pub fn prepare(
         }
     }
 
-    let (sandbox_mode, effective_sandbox_home) = resolve_effective_home_with_nested(
-        game,
-        &spec.program,
-        &config,
-        ctx.data_dir,
-        ctx.tools.bwrap_nested.unwrap_or(true),
-    )?;
-    let umu_folders = (game.runner_kind == RunnerKind::ProtonUmu).then(|| ctx.data_dir.join("umu"));
+    let (sandbox_mode, effective_sandbox_home) =
+        resolve_effective_home_with_nested(game, &spec.program, &config, ctx.data_dir, nested_ok)?;
+    let umu_folders = (game.runner_kind == RunnerKind::ProtonUmu && !direct_proton)
+        .then(|| ctx.data_dir.join("umu"));
     if let Some(umu_dir) = &umu_folders
         && (effective_sandbox_home.is_some() || sandbox_mode == SandboxMode::Bwrap)
     {

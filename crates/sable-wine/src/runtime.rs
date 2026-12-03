@@ -114,6 +114,11 @@ impl RuntimeInfo {
             .unwrap_or_else(|| self.path.join("files/bin/wine"))
     }
 
+    /// Entry script (`proton`) for Proton runtimes.
+    pub fn proton_script(&self) -> Utf8PathBuf {
+        self.path.join("proton")
+    }
+
     /// `wineserver` matching [`Self::wine_binary`].
     pub fn wineserver_binary(&self) -> Utf8PathBuf {
         let wine = self.wine_binary();

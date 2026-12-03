@@ -290,20 +290,17 @@ pub fn checks(
                 match crate::sandbox::probe_nested_bwrap(&bin) {
                     Ok(()) => out.push(check(
                         "bwrap-nested",
-                        "Nested Bubblewrap (Proton Lockout)",
+                        "Proton Bubblewrap mode",
                         CheckStatus::Pass,
-                        "nested user/PID namespaces ok (Proton umu-run sandboxing supported)",
+                        "nested user/PID namespaces ok (Proton Lockout uses umu-run inside Bubblewrap)",
                         None,
                     )),
-                    Err(err) => out.push(check(
+                    Err(_) => out.push(check(
                         "bwrap-nested",
-                        "Nested Bubblewrap (Proton Lockout)",
-                        CheckStatus::Warn,
-                        format!("nested namespaces unavailable: {err}"),
-                        Some(
-                            "Proton (umu-run) sandboxing nests pressure-vessel inside Bubblewrap. \
-                             Check AppArmor userns restrictions or use standalone Wine for Lockout.",
-                        ),
+                        "Proton Bubblewrap mode",
+                        CheckStatus::Pass,
+                        "single-level Bubblewrap active (host AppArmor/kernel restricts nested user namespaces; Proton Lockout runs Proton directly inside Sable's sandbox)",
+                        None,
                     )),
                 }
             }

@@ -865,8 +865,8 @@ fn sandbox_compatibility_rejects_and_falls_back_appropriately() {
         .unwrap(),
         SandboxMode::Bwrap
     );
-    // When AppArmor blocks nested bwrap (#13), inherited basic sandbox falls back to HomeOnly,
-    // while explicit per-game or strict Lockout fails with an actionable AppArmor error.
+    // When AppArmor/kernel blocks nested bwrap (Ubuntu 25.04+/26.04, Pop!_OS 26.04),
+    // Proton still uses SandboxMode::Bwrap via single-level ProtonDirectEngine.
     assert_eq!(
         sandbox::check_compatibility_with_nested(
             &RunnerKind::ProtonUmu,
@@ -876,19 +876,18 @@ fn sandbox_compatibility_rejects_and_falls_back_appropriately() {
             false
         )
         .unwrap(),
-        SandboxMode::HomeOnly
+        SandboxMode::Bwrap
     );
-    let err = sandbox::check_compatibility_with_nested(
-        &RunnerKind::ProtonUmu,
-        "umu-run",
-        &SandboxSpec::lockout(),
-        ConfigSource::Game,
-        false,
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("AppArmor"),
-        "expected AppArmor hint, got: {err}"
+    assert_eq!(
+        sandbox::check_compatibility_with_nested(
+            &RunnerKind::ProtonUmu,
+            "umu-run",
+            &SandboxSpec::lockout(),
+            ConfigSource::Game,
+            false,
+        )
+        .unwrap(),
+        SandboxMode::Bwrap
     );
     assert_eq!(
         sandbox::check_compatibility(
@@ -2744,4 +2743,153 @@ fn sandbox_hid_key_caps_localized_dirs_and_mount_ordering() {
             "PRESSURE_VESSEL_VARIABLE_DIR",
             "/tmp/sable-pv-var"
         ]));
+}
+
+#[test]
+fn single_level_bwrap_proton_direct_when_nested_blocked() {
+    let mut fx = Fixture::new();
+    fx.tools.bwrap = Some("/usr/bin/bwrap".into());
+    // Simulate Ubuntu 25.04+/26.04 / Pop!_OS 26.04 `bwrap-userns-restrict` blocking nested bwrap.
+    fx.tools.bwrap_nested = Some(false);
+    fx.host.insert("WAYLAND_DISPLAY".into(), "wayland-0".into());
+    fx.host
+        .insert("XDG_RUNTIME_DIR".into(), fx.root.join("run").to_string());
+
+    let (game, target) = fx.game(RunnerKind::ProtonUmu);
+    let patch = ConfigPatch {
+        sandbox: Some(SandboxSpec::lockout()),
+        ..ConfigPatch::default()
+    };
+    let cfg = resolve_config(
+        &ConfigPatch::builtin_defaults(),
+        None,
+        None,
+        Some(&patch),
+        None,
+    );
+    // Notice `umu_run` is None — single-level Proton Lockout does not even require umu-run!
+    let ctx = fx.ctx(None, None);
+    let plan = plan_prefix(&game, &cfg, &ctx).unwrap().unwrap();
+    let launch = prepare(&game, &target, cfg, &ctx, Some(&plan), None).unwrap();
+
+    assert_eq!(launch.spec.program, "/usr/bin/bwrap");
+    let proton_script = plan.runtime.proton_script();
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(2)
+            .any(|w| w == [proton_script.as_str(), "waitforexitandrun"]),
+        "expected direct Proton script invocation inside single-level bwrap, got: {:?}",
+        launch.spec.args
+    );
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--setenv", "STEAM_COMPAT_DATA_PATH", plan.prefix.as_str()]),
+        "missing STEAM_COMPAT_DATA_PATH"
+    );
+    assert!(
+        launch.spec.args.windows(3).any(|w| w
+            == [
+                "--setenv",
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+                plan.runtime.path.as_str()
+            ]),
+        "missing STEAM_COMPAT_CLIENT_INSTALL_PATH"
+    );
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--setenv", "PROTON_ENABLE_WAYLAND", "1"]),
+        "missing PROTON_ENABLE_WAYLAND=1"
+    );
+    assert!(launch.spec.args.contains(&"--unshare-net".to_string()));
+    assert!(!launch.spec.args.iter().any(|a| a == "UMU_FOLDERS_PATH"));
+    // `<prefix>/pfx` symlink must point to `.` so prefix layout stays 100% compatible with umu-run.
+    let pfx_link = std::fs::read_link(plan.prefix.join("pfx")).unwrap();
+    assert_eq!(pfx_link, std::path::Path::new("."));
+}
+
+#[test]
+fn real_bwrap_locks_inno_setup_exe_ro_while_keeping_sibling_configs_writable() {
+    let Some(bwrap) = sable_wine::which("bwrap") else {
+        return;
+    };
+    if sandbox::probe_bwrap(&bwrap).is_err() {
+        return;
+    }
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let host_home = root.join("home");
+    let sb_home = root.join("sb-home");
+    let install_dir = root.join("games/onimusha");
+    let prefix = install_dir.join("prefix");
+    let game_subdir = prefix.join("drive_c/Games/Onimusha");
+    std::fs::create_dir_all(&host_home).unwrap();
+    std::fs::create_dir_all(&sb_home).unwrap();
+    std::fs::create_dir_all(&game_subdir).unwrap();
+    let exe = game_subdir.join("Onimusha.exe");
+    let config_ini = game_subdir.join("config.ini");
+    std::fs::write(&exe, b"MZ-original-exe").unwrap();
+    std::fs::write(&config_ini, "vol=80\n").unwrap();
+
+    let script = r#"
+        set -eu
+        # Game executable must be readable, immutable, and non-removable under read_only_game_dir.
+        test "$(cat "$1")" = "MZ-original-exe"
+        ! sh -c 'echo trojan >> "$1"' _ "$1" 2>/dev/null
+        ! rm -f "$1" 2>/dev/null
+        # Sibling config.ini and shader.cache2 inside prefix/drive_c/Games/... must stay writable!
+        printf 'vol=100\n' > "$2/config.ini"
+        printf 'shader-data' > "$2/shader.cache2"
+    "#;
+    let spec = ResolvedLaunchSpec::new("/bin/sh", &game_subdir)
+        .arg("-c")
+        .arg(script)
+        .arg("_")
+        .arg(exe.as_str())
+        .arg(game_subdir.as_str());
+    let host_env = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+    let mut sb = SandboxSpec::lockout();
+    sb.block_x11 = false;
+    let ctx = SandboxMountContext {
+        host_home: &host_home,
+        sandbox_home: Some(&sb_home),
+        host_env: &host_env,
+        install_dir: Some(&install_dir),
+        working_dir: &game_subdir,
+        executable: &exe,
+        prefix: Some(&prefix),
+        runtime_dir: None,
+        umu_folders: None,
+        save_paths: &[],
+        mangohud_conf: None,
+        ntsync: false,
+        allow_audio: false,
+        reaper: None,
+    };
+    let wrapped = sandbox::wrap_with_bwrap(&bwrap, spec, &sb, &ctx).unwrap();
+    let output = std::process::Command::new(&wrapped.program)
+        .args(&wrapped.args)
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Inno Setup RO-exe bwrap test failed ({}): stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "MZ-original-exe");
+    assert_eq!(std::fs::read_to_string(&config_ini).unwrap(), "vol=100\n");
+    assert_eq!(
+        std::fs::read_to_string(game_subdir.join("shader.cache2")).unwrap(),
+        "shader-data"
+    );
 }

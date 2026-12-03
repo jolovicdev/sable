@@ -1115,11 +1115,17 @@ mod tests {
 
         assert_eq!(items[0].external_id, "ACH_1");
         assert_eq!(items[0].name, "First Blood");
-        assert_eq!(items[0].description.as_deref(), Some("Defeat the first boss."));
+        assert_eq!(
+            items[0].description.as_deref(),
+            Some("Defeat the first boss.")
+        );
         assert!(items[0].unlocked);
         assert_eq!(items[0].unlocked_at, Some(1_796_200_000));
         assert!(!items[0].hidden);
-        assert_eq!(items[0].icon_url.as_deref(), Some("https://example.invalid/1.jpg"));
+        assert_eq!(
+            items[0].icon_url.as_deref(),
+            Some("https://example.invalid/1.jpg")
+        );
 
         assert_eq!(items[1].external_id, "ACH_2");
         assert_eq!(items[1].name, "Secret Path");
@@ -1128,7 +1134,9 @@ mod tests {
         assert!(items[1].hidden);
         assert_eq!(
             items[1].icon_url.as_deref(),
-            Some("https://shared.fastly.steamstatic.com/community_assets/images/apps/2638890/abc_gray.jpg")
+            Some(
+                "https://shared.fastly.steamstatic.com/community_assets/images/apps/2638890/abc_gray.jpg"
+            )
         );
     }
 }

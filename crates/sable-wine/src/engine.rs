@@ -96,6 +96,65 @@ impl ProtonUmuEngine<'_> {
     }
 }
 
+/// Ensures `<prefix>/pfx` symlinks to `.` when absent, matching `umu-run`'s layout so direct
+/// Proton launches (`STEAM_COMPAT_DATA_PATH=<prefix>`) share the exact same `drive_c` and
+/// registry files as `umu-run` and standalone Wine.
+pub fn ensure_proton_pfx_link(prefix: &Utf8Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(prefix.as_std_path())?;
+    let pfx = prefix.join("pfx");
+    if std::fs::symlink_metadata(pfx.as_std_path()).is_err() {
+        std::os::unix::fs::symlink(".", pfx.as_std_path())?;
+    }
+    Ok(())
+}
+
+/// Runs games directly through `<PROTONPATH>/proton <verb>` without `umu-run` / `pressure-vessel`.
+///
+/// Used when Sable wraps Proton inside its own single-level Bubblewrap sandbox on hosts whose
+/// AppArmor/kernel policy (e.g. Ubuntu 25.04+/26.04 and Pop!_OS 26.04 `bwrap-userns-restrict`)
+/// blocks nested user namespaces inside `/usr/bin/bwrap`.
+pub struct ProtonDirectEngine<'a> {
+    pub game_id: &'a str,
+    pub install_dir: Option<&'a Utf8Path>,
+    pub verb: PrefixVerb,
+}
+
+impl ProtonDirectEngine<'_> {
+    pub fn command(&self, req: &WineRequest<'_>) -> WineCommand {
+        let app_id = self.game_id.strip_prefix("umu-").unwrap_or(self.game_id);
+        let numeric_app_id = if !app_id.is_empty() && app_id.bytes().all(|b| b.is_ascii_digit()) {
+            app_id
+        } else {
+            "0"
+        };
+        let install_path = self
+            .install_dir
+            .or_else(|| req.executable.parent().filter(|p| !p.as_str().is_empty()))
+            .unwrap_or(req.prefix);
+        let vars = [
+            ("STEAM_COMPAT_DATA_PATH", req.prefix.to_string()),
+            (
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+                req.runtime.path.to_string(),
+            ),
+            ("STEAM_COMPAT_INSTALL_PATH", install_path.to_string()),
+            ("SteamAppId", numeric_app_id.into()),
+            ("SteamGameId", self.game_id.into()),
+            ("WINEARCH", "win64".into()),
+        ];
+        let flags = [
+            ("PROTON_NO_ESYNC", !req.esync),
+            ("PROTON_NO_FSYNC", !req.fsync),
+            ("PROTON_USE_NTSYNC", req.ntsync),
+            ("PROTON_ENABLE_WAYLAND", req.wayland),
+            ("PROTON_ENABLE_HDR", req.hdr),
+        ];
+        let mut cmd = req.build(req.runtime.proton_script().to_string(), vars, &flags);
+        cmd.args.insert(0, self.verb.proton_verb().into());
+        cmd
+    }
+}
+
 /// Runs games with a standalone Wine build.
 pub struct WineStandaloneEngine;
 

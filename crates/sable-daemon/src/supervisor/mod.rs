@@ -629,11 +629,10 @@ async fn supervise(
     reader: OwnedReadHalf,
     shim: &SpawnedShim,
 ) -> Outcome {
-    let _ach_watcher = AbortOnDrop(
-        live.kind
-            .is_game()
-            .then(|| crate::achievements::spawn_session_watcher(daemon.clone(), live.game.clone())),
-    );
+    let _ach_watcher =
+        AbortOnDrop(live.kind.is_game().then(|| {
+            crate::achievements::spawn_session_watcher(daemon.clone(), live.game.clone())
+        }));
     let mut reader = Some(reader);
     let emptied = shim.cgroup_dir.clone().map(watch_cgroup_empty);
     let (result_path, control_path) = (

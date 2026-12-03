@@ -252,7 +252,22 @@ impl DaemonHost {
                 .find(|r| r.kind == RuntimeKind::Wine)
                 .ok_or_else(|| missing_runtime("wine"))?,
         };
-        let umu = if is_proton {
+        // Explicit per-install `request.sandbox` (from the Lockout wizard or `--lockout`)
+        // overrides the global setting using `sb.enabled`; when absent, fall back to the
+        // global/runner sandbox only if `sandbox_installers` is enabled.
+        let effective_sandbox = match &self.sandbox {
+            Some(sb) => sb.enabled.then(|| sb.clone()),
+            None => cfg
+                .sandbox
+                .value
+                .as_ref()
+                .filter(|sb| sb.enabled && sb.sandbox_installers)
+                .cloned(),
+        };
+        let use_direct_proton = is_proton
+            && effective_sandbox.is_some()
+            && !self.daemon.runners.tools.bwrap_nested.unwrap_or(true);
+        let umu = if is_proton && !use_direct_proton {
             let progress = |done: u64, total: Option<u64>| {
                 self.progress.throttled(
                     || format!("{}: downloading umu-launcher", self.label),
@@ -297,14 +312,71 @@ impl DaemonHost {
         };
         let is_winetricks = matches!(inv.action, WineAction::Winetricks { .. });
         let wineserver = selected.wineserver_binary();
-        let base = if let Some(umu) = &umu {
+        let proton_verb = if shared { "runinprefix" } else { "run" };
+        let (program, args) = if let Some(umu) = &umu {
             env.insert("PROTONPATH".into(), selected.path.to_string());
             env.insert("GAMEID".into(), "umu-default".into());
-            env.insert(
-                "PROTON_VERB".into(),
-                if shared { "runinprefix" } else { "run" }.into(),
+            env.insert("PROTON_VERB".into(), proton_verb.into());
+            let base = umu.to_string();
+            match inv.action {
+                WineAction::Boot => (base, vec!["wineboot".into(), "-u".into()]),
+                WineAction::Exec {
+                    executable, args, ..
+                } => (
+                    base,
+                    std::iter::once(executable.to_string())
+                        .chain(args)
+                        .collect(),
+                ),
+                WineAction::Winetricks { verbs } => (
+                    base,
+                    std::iter::once("winetricks".into()).chain(verbs).collect(),
+                ),
+            }
+        } else if use_direct_proton {
+            tracing::info!(
+                prefix = %inv.prefix,
+                runtime = %selected.id,
+                "nested bwrap unavailable; running Proton installer directly inside single-level Bubblewrap"
             );
-            umu.to_string()
+            sable_wine::engine::ensure_proton_pfx_link(&inv.prefix)?;
+            env.insert("STEAM_COMPAT_DATA_PATH".into(), inv.prefix.to_string());
+            env.insert(
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
+                selected.path.to_string(),
+            );
+            env.insert("STEAM_COMPAT_INSTALL_PATH".into(), cwd.to_string());
+            env.insert("SteamAppId".into(), "0".into());
+            env.insert("SteamGameId".into(), "umu-default".into());
+            env.insert("WINEARCH".into(), "win64".into());
+            let base = selected.proton_script().to_string();
+            match inv.action {
+                WineAction::Boot => (
+                    base,
+                    vec![proton_verb.into(), "wineboot".into(), "-u".into()],
+                ),
+                WineAction::Exec {
+                    executable, args, ..
+                } => (
+                    base,
+                    [proton_verb.to_string(), executable.to_string()]
+                        .into_iter()
+                        .chain(args)
+                        .collect(),
+                ),
+                WineAction::Winetricks { verbs } => {
+                    let wt = sable_wine::which("winetricks")
+                        .ok_or_else(|| missing_runtime("winetricks"))?;
+                    env.insert("WINE".into(), selected.wine_binary().to_string());
+                    if wineserver.is_file() {
+                        env.insert("WINESERVER".into(), wineserver.to_string());
+                    }
+                    (
+                        wt.to_string(),
+                        std::iter::once("-q".into()).chain(verbs).collect(),
+                    )
+                }
+            }
         } else {
             let wine_bin = selected.wine_binary().to_string();
             env.insert(
@@ -315,43 +387,25 @@ impl DaemonHost {
             if wineserver.is_file() {
                 env.insert("WINESERVER".into(), wineserver.to_string());
             }
-            wine_bin
-        };
-        let (program, args) = match inv.action {
-            WineAction::Boot => (base, vec!["wineboot".into(), "-u".into()]),
-            WineAction::Exec {
-                executable, args, ..
-            } => (
-                base,
-                std::iter::once(executable.to_string())
-                    .chain(args)
-                    .collect(),
-            ),
-            WineAction::Winetricks { verbs } if is_proton => (
-                base,
-                std::iter::once("winetricks".into()).chain(verbs).collect(),
-            ),
-            WineAction::Winetricks { verbs } => {
-                let wt =
-                    sable_wine::which("winetricks").ok_or_else(|| missing_runtime("winetricks"))?;
-                (
-                    wt.to_string(),
-                    std::iter::once("-q".into()).chain(verbs).collect(),
-                )
+            match inv.action {
+                WineAction::Boot => (wine_bin, vec!["wineboot".into(), "-u".into()]),
+                WineAction::Exec {
+                    executable, args, ..
+                } => (
+                    wine_bin,
+                    std::iter::once(executable.to_string())
+                        .chain(args)
+                        .collect(),
+                ),
+                WineAction::Winetricks { verbs } => {
+                    let wt = sable_wine::which("winetricks")
+                        .ok_or_else(|| missing_runtime("winetricks"))?;
+                    (
+                        wt.to_string(),
+                        std::iter::once("-q".into()).chain(verbs).collect(),
+                    )
+                }
             }
-        };
-
-        // Explicit per-install `request.sandbox` (from the Lockout wizard or `--lockout`)
-        // overrides the global setting using `sb.enabled`; when absent, fall back to the
-        // global/runner sandbox only if `sandbox_installers` is enabled.
-        let effective_sandbox = match &self.sandbox {
-            Some(sb) => sb.enabled.then(|| sb.clone()),
-            None => cfg
-                .sandbox
-                .value
-                .as_ref()
-                .filter(|sb| sb.enabled && sb.sandbox_installers)
-                .cloned(),
         };
 
         let ran_sandboxed = effective_sandbox.is_some();
@@ -360,14 +414,6 @@ impl DaemonHost {
                 return Err(unsupported(
                     "cannot run a sandboxed installer in a Wine prefix that is currently in use \
                      by a running game (would start a second wineserver); close the running game first",
-                ));
-            }
-            if is_proton && self.daemon.runners.tools.bwrap_nested == Some(false) {
-                return Err(unsupported(
-                    "Proton (umu-run) sandboxing requires nested Bubblewrap user namespaces, \
-                     which are blocked on this host (for example by Ubuntu's AppArmor \
-                     bwrap-userns-restrict profile). Use standalone Wine for Lockout or \
-                     allow nested user namespaces.",
                 ));
             }
             if let Some(umu_bin) = &umu {
@@ -408,7 +454,8 @@ impl DaemonHost {
                     sable_wine::engine::set_graphics_driver(&inv.prefix, true)?;
                 }
             }
-            let umu_folders = is_proton.then(|| self.daemon.paths.data.join("umu"));
+            let umu_folders =
+                (is_proton && !use_direct_proton).then(|| self.daemon.paths.data.join("umu"));
             let mut spec = ResolvedLaunchSpec::new(program, cwd.clone());
             spec.args = args;
             for (k, v) in env {
