@@ -240,12 +240,23 @@ pub fn resolve_effective_home(
     config: &ResolvedConfig,
     data_dir: &Utf8Path,
 ) -> Result<(SandboxMode, Option<Utf8PathBuf>), SableError> {
+    resolve_effective_home_with_nested(game, program, config, data_dir, true)
+}
+
+pub fn resolve_effective_home_with_nested(
+    game: &Game,
+    program: &str,
+    config: &ResolvedConfig,
+    data_dir: &Utf8Path,
+    nested_bwrap_ok: bool,
+) -> Result<(SandboxMode, Option<Utf8PathBuf>), SableError> {
     let mode = match &config.sandbox.value {
-        Some(sandbox_spec) => sandbox::check_compatibility(
+        Some(sandbox_spec) => sandbox::check_compatibility_with_nested(
             &game.runner_kind,
             program,
             sandbox_spec,
             config.sandbox.source,
+            nested_bwrap_ok,
         )?,
         None => SandboxMode::Disabled,
     };
@@ -364,8 +375,13 @@ pub fn prepare_tool(
         });
     }
     tool.validate()?;
-    let (sandbox_mode, effective_sandbox_home) =
-        resolve_effective_home(game, "", &config, ctx.data_dir)?;
+    let (sandbox_mode, effective_sandbox_home) = resolve_effective_home_with_nested(
+        game,
+        "",
+        &config,
+        ctx.data_dir,
+        ctx.tools.bwrap_nested.unwrap_or(true),
+    )?;
     let (exe, args, working_dir) = match tool {
         WineTool::Winecfg => ("winecfg".into(), Vec::new(), plan.prefix.clone()),
         WineTool::Regedit => ("regedit".into(), Vec::new(), plan.prefix.clone()),
@@ -399,8 +415,11 @@ pub fn prepare_tool(
     )?;
     let cmd = wine_command(game, &config, ctx, plan, Some(verb), &exe, &args)?;
     let drain_kill = apply_wine(&mut spec, &cmd, ctx.host_env);
-    if game.runner_kind == RunnerKind::ProtonUmu && effective_sandbox_home.is_some() {
-        spec.set_env("UMU_FOLDERS_PATH", ctx.data_dir.join("umu").as_str());
+    let umu_folders = (game.runner_kind == RunnerKind::ProtonUmu).then(|| ctx.data_dir.join("umu"));
+    if let Some(umu_dir) = &umu_folders
+        && (effective_sandbox_home.is_some() || sandbox_mode == SandboxMode::Bwrap)
+    {
+        spec.set_env("UMU_FOLDERS_PATH", umu_dir.as_str());
     }
     if game.runner_kind == RunnerKind::Wine && matches!(tool, WineTool::Winetricks { .. }) {
         let winetricks =
@@ -415,6 +434,12 @@ pub fn prepare_tool(
     if sandbox_mode == SandboxMode::Bwrap
         && let Some(sandbox_spec) = &config.sandbox.value
     {
+        if game.runner_kind == RunnerKind::ProtonUmu
+            && sandbox_spec.block_x11
+            && !config.env.contains_key("PROTON_ENABLE_WAYLAND")
+        {
+            spec.set_env("PROTON_ENABLE_WAYLAND", "1");
+        }
         let bwrap = ctx
             .tools
             .bwrap
@@ -432,9 +457,11 @@ pub fn prepare_tool(
             executable: &exe,
             prefix: Some(plan.prefix.as_path()),
             runtime_dir: Some(plan.runtime.path.as_path()),
+            umu_folders: umu_folders.as_deref(),
             save_paths,
             mangohud_conf: None,
             ntsync: config.ntsync.value.unwrap_or(false),
+            allow_audio: true,
             reaper: ctx.reaper,
         };
         spec = sandbox::wrap_with_bwrap(bwrap, spec, sandbox_spec, &mount_ctx)?;
@@ -516,10 +543,18 @@ pub fn prepare(
         }
     }
 
-    let (sandbox_mode, effective_sandbox_home) =
-        resolve_effective_home(game, &spec.program, &config, ctx.data_dir)?;
-    if game.runner_kind == RunnerKind::ProtonUmu && effective_sandbox_home.is_some() {
-        spec.set_env("UMU_FOLDERS_PATH", ctx.data_dir.join("umu").as_str());
+    let (sandbox_mode, effective_sandbox_home) = resolve_effective_home_with_nested(
+        game,
+        &spec.program,
+        &config,
+        ctx.data_dir,
+        ctx.tools.bwrap_nested.unwrap_or(true),
+    )?;
+    let umu_folders = (game.runner_kind == RunnerKind::ProtonUmu).then(|| ctx.data_dir.join("umu"));
+    if let Some(umu_dir) = &umu_folders
+        && (effective_sandbox_home.is_some() || sandbox_mode == SandboxMode::Bwrap)
+    {
+        spec.set_env("UMU_FOLDERS_PATH", umu_dir.as_str());
     }
     if sandbox_mode != SandboxMode::Bwrap
         && let Some(home) = &effective_sandbox_home
@@ -541,6 +576,17 @@ pub fn prepare(
         for (k, v) in gpu::selection_env(gpu) {
             spec.set_env(k, v);
         }
+    }
+
+    let use_gamescope = config.gamescope.value.is_some() && ctx.tools.gamescope.is_some();
+    if sandbox_mode == SandboxMode::Bwrap
+        && let Some(sandbox_spec) = &config.sandbox.value
+        && sandbox_spec.block_x11
+        && game.runner_kind == RunnerKind::ProtonUmu
+        && !use_gamescope
+        && !config.env.contains_key("PROTON_ENABLE_WAYLAND")
+    {
+        spec.set_env("PROTON_ENABLE_WAYLAND", "1");
     }
 
     let (mut spec, mangohud_file) = wrappers::apply_display(
@@ -570,9 +616,11 @@ pub fn prepare(
             executable: &exe,
             prefix: prefix.map(|p| p.prefix.as_path()),
             runtime_dir: prefix.map(|p| p.runtime.path.as_path()),
+            umu_folders: umu_folders.as_deref(),
             save_paths,
             mangohud_conf: mangohud_file.as_ref().map(|(p, _)| p.as_path()),
             ntsync: config.ntsync.value.unwrap_or(false),
+            allow_audio: true,
             reaper: ctx.reaper,
         };
         spec = sandbox::wrap_with_bwrap(bwrap, spec, sandbox_spec, &mount_ctx)?;

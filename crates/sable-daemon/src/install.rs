@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use sable_core::config::WineArch;
+use sable_core::config::{SandboxSpec, WineArch};
 use sable_core::records::{GameSource, InstallTransaction, InstallTxState};
 use sable_core::time::unix_now;
 use sable_core::{
-    ConfigPatch, EnvOp, Game, InstallState, LaunchTarget, RunnerKind, SableError, SourceId, TxId,
+    ConfigPatch, EnvOp, Game, InstallState, LaunchTarget, ResolvedLaunchSpec, RunnerKind,
+    SableError, SourceId, TxId,
 };
 use sable_db::repo::config_layers::{self, ConfigScope};
 use sable_db::repo::{games, install_tx, sources, targets};
@@ -19,6 +20,7 @@ use sable_installer::exec::{
     self, BoxFuture, ExecContext, InstallHost, Installed, WineAction, WineInvocation,
 };
 use sable_ipc::{Event, InstallPrompt, InstallRequest, InstallSource, PromptKind};
+use sable_runners::sandbox::{self, SandboxMountContext};
 use sable_wine::prefix_lock::{PrefixClaim, PrefixLocks, PrefixVerb};
 use sable_wine::runtime::{self, RuntimeKind};
 use tokio::sync::oneshot;
@@ -26,6 +28,7 @@ use tokio::sync::oneshot;
 use crate::paths::env_or;
 use crate::state::{
     Daemon, ProgressEmitter, ensure_parent, lock, missing_runtime, task_id, task_id_for,
+    unsupported,
 };
 
 struct Task {
@@ -139,6 +142,9 @@ struct DaemonHost {
     label: String,
     log: Utf8PathBuf,
     progress: ProgressEmitter,
+    sandbox: Option<SandboxSpec>,
+    sandbox_home: Utf8PathBuf,
+    display_env: BTreeMap<String, String>,
 }
 
 impl DaemonHost {
@@ -165,6 +171,18 @@ impl DaemonHost {
         env: BTreeMap<String, String>,
         cwd: &Utf8Path,
     ) -> Result<(), SableError> {
+        let env_opt: BTreeMap<String, Option<String>> =
+            env.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        self.run_spec(program, &args, &env_opt, cwd).await
+    }
+
+    async fn run_spec(
+        &self,
+        program: &str,
+        args: &[String],
+        env: &BTreeMap<String, Option<String>>,
+        cwd: &Utf8Path,
+    ) -> Result<(), SableError> {
         ensure_parent(&self.log)?;
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -172,14 +190,24 @@ impl DaemonHost {
             .open(&self.log)?;
         let err = log.try_clone()?;
         std::fs::create_dir_all(cwd)?;
-        let mut child = tokio::process::Command::new(program)
-            .args(&args)
-            .envs(&env)
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(log)
             .stderr(err)
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        for (k, v) in env {
+            match v {
+                Some(val) => {
+                    cmd.env(k, val);
+                }
+                None => {
+                    cmd.env_remove(k);
+                }
+            }
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| missing_runtime(format!("{program} ({e})")))?;
         let status = loop {
@@ -248,20 +276,28 @@ impl DaemonHost {
 
         let mut env = inv.env.clone();
         env.insert("WINEPREFIX".into(), inv.prefix.to_string());
-        let cwd = match &inv.action {
+        let (cwd, setup_exe) = match &inv.action {
             WineAction::Exec {
-                working_dir: Some(w),
+                executable,
+                working_dir,
                 ..
-            } => w.clone(),
-            WineAction::Exec { executable, .. } => executable
-                .parent()
-                .filter(|p| !p.as_str().is_empty())
-                .map(Utf8Path::to_path_buf)
-                .unwrap_or_else(|| inv.prefix.clone()),
-            _ => inv.prefix.clone(),
+            } => {
+                let wd = working_dir
+                    .clone()
+                    .or_else(|| {
+                        executable
+                            .parent()
+                            .filter(|p| !p.as_str().is_empty())
+                            .map(Utf8Path::to_path_buf)
+                    })
+                    .unwrap_or_else(|| inv.prefix.clone());
+                (wd, Some(executable.clone()))
+            }
+            _ => (inv.prefix.clone(), None),
         };
+        let is_winetricks = matches!(inv.action, WineAction::Winetricks { .. });
         let wineserver = selected.wineserver_binary();
-        let base = if let Some(umu) = umu {
+        let base = if let Some(umu) = &umu {
             env.insert("PROTONPATH".into(), selected.path.to_string());
             env.insert("GAMEID".into(), "umu-default".into());
             env.insert(
@@ -304,8 +340,183 @@ impl DaemonHost {
                 )
             }
         };
+
+        // Explicit per-install `request.sandbox` (from the Lockout wizard or `--lockout`)
+        // overrides the global setting using `sb.enabled`; when absent, fall back to the
+        // global/runner sandbox only if `sandbox_installers` is enabled.
+        let effective_sandbox = match &self.sandbox {
+            Some(sb) => sb.enabled.then(|| sb.clone()),
+            None => cfg
+                .sandbox
+                .value
+                .as_ref()
+                .filter(|sb| sb.enabled && sb.sandbox_installers)
+                .cloned(),
+        };
+
+        let ran_sandboxed = effective_sandbox.is_some();
+        let run_result = if let Some(sb) = effective_sandbox {
+            if shared {
+                return Err(unsupported(
+                    "cannot run a sandboxed installer in a Wine prefix that is currently in use \
+                     by a running game (would start a second wineserver); close the running game first",
+                ));
+            }
+            if is_proton && self.daemon.runners.tools.bwrap_nested == Some(false) {
+                return Err(unsupported(
+                    "Proton (umu-run) sandboxing requires nested Bubblewrap user namespaces, \
+                     which are blocked on this host (for example by Ubuntu's AppArmor \
+                     bwrap-userns-restrict profile). Use standalone Wine for Lockout or \
+                     allow nested user namespaces.",
+                ));
+            }
+            if let Some(umu_bin) = &umu {
+                crate::runners::ensure_umu_runtime(&self.daemon, umu_bin, &selected.path).await?;
+            }
+            let bwrap = self
+                .daemon
+                .runners
+                .tools
+                .bwrap
+                .as_deref()
+                .ok_or_else(|| missing_runtime("bwrap (bubblewrap)"))?;
+            let mut install_sb = SandboxSpec {
+                enabled: true,
+                isolate_home: sb.isolate_home,
+                // Winetricks fetches runtime components over HTTP; keep network isolated for
+                // setup.exe, .msi, and wineboot when requested.
+                isolate_network: if is_winetricks {
+                    false
+                } else {
+                    sb.isolate_network
+                },
+                read_only_game_dir: true,
+                allow_controllers: false,
+                block_x11: sb.block_x11,
+                sandbox_installers: true,
+                extra_ro_binds: sb.extra_ro_binds,
+                extra_rw_binds: sb.extra_rw_binds,
+                pass_env: sb.pass_env,
+            };
+            if install_sb.block_x11 {
+                if is_proton {
+                    env.entry("PROTON_ENABLE_WAYLAND".into())
+                        .or_insert_with(|| "1".into());
+                } else {
+                    // Persists the Wine Wayland driver in `user.reg` for this install; subsequent
+                    // non-Wayland launches reset it in `crate::runners::prepare`.
+                    sable_wine::engine::set_graphics_driver(&inv.prefix, true)?;
+                }
+            }
+            let umu_folders = is_proton.then(|| self.daemon.paths.data.join("umu"));
+            let mut spec = ResolvedLaunchSpec::new(program, cwd.clone());
+            spec.args = args;
+            for (k, v) in env {
+                spec.set_env(k, v);
+            }
+            let mut host_env: BTreeMap<String, String> = std::env::vars().collect();
+            // Fill in missing display session vars from the client request when sabled was
+            // started by systemd before graphical session variables were imported.
+            for key in [
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "DISPLAY",
+                "XAUTHORITY",
+            ] {
+                if !host_env.get(key).is_some_and(|v| !v.is_empty())
+                    && let Some(val) = self.display_env.get(key).filter(|v| !v.is_empty())
+                {
+                    host_env.insert(key.into(), val.clone());
+                }
+            }
+            let norm_host_home = sandbox::normalize_path(&self.daemon.paths.home);
+            let raw_setup_dir = setup_exe
+                .as_deref()
+                .and_then(Utf8Path::parent)
+                .filter(|p| !p.as_str().is_empty());
+            let setup_stem = setup_exe
+                .as_deref()
+                .and_then(Utf8Path::file_stem)
+                .map(str::to_ascii_lowercase);
+            // If setup.exe sits directly inside a broad personal directory (e.g. ~/Downloads
+            // or ~/Desktop), never expose the whole folder; mount only setup.exe plus regular
+            // installer payload sidecars (archives, numbered volumes, or basename-matching parts)
+            // inside an empty tmpfs.
+            let setup_dir = match raw_setup_dir {
+                Some(dir)
+                    if install_sb.isolate_home
+                        && sandbox::is_broad_user_dir(dir, &norm_host_home) =>
+                {
+                    if let Ok(entries) = std::fs::read_dir(dir.as_std_path()) {
+                        let mut payloads: Vec<Utf8PathBuf> = entries
+                            .flatten()
+                            .filter_map(|e| {
+                                let meta = e.metadata().ok()?;
+                                // Skip directories and symlinks so a symlink in ~/Downloads
+                                // cannot point at unrelated host files.
+                                let sym = std::fs::symlink_metadata(e.path()).ok()?;
+                                if sym.file_type().is_symlink() || !meta.is_file() {
+                                    return None;
+                                }
+                                let p = Utf8PathBuf::from_path_buf(e.path()).ok()?;
+                                is_installer_sidecar(&p, setup_stem.as_deref()).then_some(p)
+                            })
+                            .collect();
+                        payloads.sort();
+                        for payload in payloads {
+                            if setup_exe.as_deref() != Some(payload.as_path())
+                                && !install_sb.extra_ro_binds.contains(&payload)
+                            {
+                                install_sb.extra_ro_binds.push(payload);
+                            }
+                        }
+                    }
+                    None
+                }
+                Some(dir) if install_sb.isolate_home && norm_host_home.starts_with(dir) => None,
+                other => other,
+            };
+            let reaper = if self.daemon.shim_bin.is_absolute() && self.daemon.shim_bin.is_file() {
+                Some(self.daemon.shim_bin.clone())
+            } else {
+                sable_wine::which(self.daemon.shim_bin.as_str()).filter(|p| p.is_file())
+            };
+            let fallback_exe = Utf8PathBuf::from(&spec.program);
+            let exe_path = setup_exe.as_deref().unwrap_or(fallback_exe.as_path());
+            let mount_ctx = SandboxMountContext {
+                host_home: &self.daemon.paths.home,
+                sandbox_home: install_sb
+                    .isolate_home
+                    .then_some(self.sandbox_home.as_path()),
+                host_env: &host_env,
+                install_dir: setup_dir,
+                working_dir: &cwd,
+                executable: exe_path,
+                prefix: Some(inv.prefix.as_path()),
+                runtime_dir: Some(selected.path.as_path()),
+                umu_folders: umu_folders.as_deref(),
+                save_paths: &[],
+                mangohud_conf: None,
+                ntsync: cfg.ntsync.value.unwrap_or(false),
+                allow_audio: false,
+                reaper: reaper.as_deref(),
+            };
+            let wrapped = sandbox::wrap_with_bwrap(bwrap, spec, &install_sb, &mount_ctx)?;
+            self.run_spec(&wrapped.program, &wrapped.args, &wrapped.env, &cwd)
+                .await
+        } else {
+            self.run(&program, args, env, &cwd).await
+        };
+
+        if ran_sandboxed {
+            // Inside the sandbox, `sable-shim --reap` waits for all child installer processes
+            // and the in-sandbox `wineserver` to drain and flush registry writes before exit,
+            // and `bwrap --die-with-parent` tears down the PID namespace on failure.
+            return run_result;
+        }
+
         let server_env = BTreeMap::from([("WINEPREFIX".into(), inv.prefix.to_string())]);
-        if let Err(err) = self.run(&program, args, env, &cwd).await {
+        if let Err(err) = run_result {
             if !shared {
                 let _ = crate::runners::run_wineserver(
                     &wineserver,
@@ -336,6 +547,45 @@ impl DaemonHost {
         }
         Ok(())
     }
+}
+
+fn is_installer_sidecar(path: &Utf8Path, setup_stem: Option<&str>) -> bool {
+    let Some(ext) = path.extension().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if matches!(
+        ext.as_str(),
+        "bin" | "cab" | "msi" | "mst" | "msp" | "arc" | "doi" | "pak" | "7z" | "hdr" | "dat"
+    ) {
+        return true;
+    }
+    // Numbered split-archive volumes (.001..999, .w01..99, .r00..99).
+    let bytes = ext.as_bytes();
+    if bytes.len() == 3
+        && (bytes.iter().all(u8::is_ascii_digit)
+            || (matches!(bytes[0], b'w' | b'r' | b'z')
+                && bytes[1].is_ascii_digit()
+                && bytes[2].is_ascii_digit()))
+    {
+        return true;
+    }
+    // Files sharing the setup executable's basename prefix (e.g. `setup-1a.bin`, `setup_part2.exe`),
+    // excluding unrelated document/secret file types.
+    if let (Some(stem), Some(file_stem)) = (
+        setup_stem.filter(|s| s.len() >= 3),
+        path.file_stem().map(str::to_ascii_lowercase),
+    ) && (file_stem == stem
+        || file_stem
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with(['-', '_', '.'])))
+        && !matches!(
+            ext.as_str(),
+            "pdf" | "txt" | "doc" | "docx" | "csv" | "json" | "key" | "pem" | "kdbx" | "env"
+        )
+    {
+        return true;
+    }
+    false
 }
 
 impl InstallHost for DaemonHost {
@@ -449,6 +699,7 @@ async fn register(
     installed: &Installed,
     provider: &str,
     external: &str,
+    sandbox: Option<SandboxSpec>,
 ) -> Result<Game, SableError> {
     let runner: RunnerKind = plan
         .runner
@@ -469,6 +720,7 @@ async fn register(
     let mut patch = ConfigPatch {
         prefix_path: installed.prefix.clone(),
         wine_arch: plan.game.win32.then_some(WineArch::Win32),
+        sandbox,
         env: plan
             .env
             .iter()
@@ -546,6 +798,11 @@ async fn run_install_task(
     target: Utf8PathBuf,
     request: InstallRequest,
 ) {
+    let install_sandbox_home = daemon
+        .paths
+        .data
+        .join("sandboxes")
+        .join(format!("install-{tx_id}"));
     let host = DaemonHost {
         log: daemon
             .paths
@@ -558,6 +815,9 @@ async fn run_install_task(
         tx: tx_id,
         runner: plan.runner.parse().unwrap_or(RunnerKind::LinuxNative),
         label: plan.name.clone(),
+        sandbox: request.sandbox.clone(),
+        sandbox_home: install_sandbox_home.clone(),
+        display_env: request.display_env.clone(),
     };
     let result = async {
         let cache = DownloadCache::new(&daemon.paths.downloads())?;
@@ -572,9 +832,20 @@ async fn run_install_task(
             provided_files: request.files,
         };
         let installed = exec::execute(&plan, &ctx, &host).await?;
-        register(&daemon, &plan, &installed, &provider, &external).await
+        register(
+            &daemon,
+            &plan,
+            &installed,
+            &provider,
+            &external,
+            request.sandbox,
+        )
+        .await
     }
     .await;
+    if install_sandbox_home.exists() {
+        let _ = std::fs::remove_dir_all(&install_sandbox_home);
+    }
     let (state, error, game) = match &result {
         Ok(game) => (InstallTxState::Completed, None, Some(game.slug.clone())),
         Err(SableError::Cancelled) => (InstallTxState::RolledBack, Some("cancelled".into()), None),

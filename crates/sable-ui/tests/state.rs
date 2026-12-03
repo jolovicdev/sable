@@ -1554,3 +1554,105 @@ fn library_changed_events_coalesce_while_games_refresh_is_in_flight() {
     assert!(app.notice.is_none());
     let _ = std::fs::remove_file(sock);
 }
+
+#[test]
+fn wizard_shows_uac_lockout_prompt_for_windows_exe_and_allows_manual_opt_out() {
+    use sable_ui::app::GlobalEdit;
+    use sable_ui::panels::{WizardField, WizardKind, WizardMsg};
+
+    let mut app = App::new(Mode::Grid);
+    let (client, _rt, sock) = dummy_client();
+    app.client = Some(client);
+
+    // 1. Custom setup.exe opens the UAC-style Lockout prompt with Lockout ON by default.
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Choose(WizardKind::Setup)),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Field(
+            WizardField::Path,
+            "/downloads/Repack/setup.exe".into(),
+        )),
+    );
+    let _ = update(&mut app, Message::Wizard(WizardMsg::Submit));
+    assert!(
+        app.wizard.lockout_prompt,
+        "setup.exe must trigger Lockout prompt"
+    );
+    assert!(app.wizard.lockout_enabled, "Lockout must default to ON");
+    assert!(
+        app.wizard.lockout_read_only_game_dir,
+        "Setup installer should default read_only_game_dir ON"
+    );
+
+    // Manual opt-out flips lockout_enabled OFF; Back returns to the form.
+    let _ = update(&mut app, Message::Wizard(WizardMsg::LockoutToggle(false)));
+    assert!(!app.wizard.lockout_enabled);
+    let _ = update(&mut app, Message::Wizard(WizardMsg::LockoutBack));
+    assert!(!app.wizard.lockout_prompt);
+
+    // 2. AddLocal with a Windows .exe triggers the UAC-style Lockout prompt defaulting ON,
+    // with read_only_game_dir OFF so portable games can save next to their .exe.
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Choose(WizardKind::AddLocal)),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Field(WizardField::Title, "Repack Game".into())),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Field(
+            WizardField::Path,
+            "/games/repack/Game.exe".into(),
+        )),
+    );
+    let _ = update(&mut app, Message::Wizard(WizardMsg::Submit));
+    assert!(app.wizard.lockout_prompt);
+    assert!(app.wizard.lockout_enabled);
+    assert!(
+        !app.wizard.lockout_read_only_game_dir,
+        "AddLocal portable .exe must default read_only_game_dir OFF"
+    );
+
+    // 3. Native Linux executable skips the Windows Lockout prompt.
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Choose(WizardKind::AddLocal)),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Field(WizardField::Title, "Celeste".into())),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Field(
+            WizardField::Path,
+            "/games/celeste/Celeste".into(),
+        )),
+    );
+    let _ = update(
+        &mut app,
+        Message::Wizard(WizardMsg::Field(WizardField::Runner, "linux-native".into())),
+    );
+    let _ = update(&mut app, Message::Wizard(WizardMsg::Submit));
+    assert!(!app.wizard.lockout_prompt);
+
+    // 4. GlobalEdit::SandboxLockout enables all Lockout toggles on the global layer.
+    let _ = update(
+        &mut app,
+        Message::GlobalLoaded(Ok(Box::new((None, vec![])))),
+    );
+    let _ = update(&mut app, Message::GlobalEdit(GlobalEdit::SandboxLockout));
+    let sb = app.global_settings.patch.sandbox.as_ref().unwrap();
+    assert!(sb.enabled);
+    assert!(sb.isolate_home);
+    assert!(sb.isolate_network);
+    assert!(sb.read_only_game_dir);
+    assert!(sb.sandbox_installers);
+
+    let _ = std::fs::remove_file(sock);
+}

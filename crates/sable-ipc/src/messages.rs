@@ -223,6 +223,8 @@ pub struct AddLocalGame {
     pub args: Vec<String>,
     pub working_dir: Option<Utf8PathBuf>,
     pub install_dir: Option<Utf8PathBuf>,
+    #[serde(default)]
+    pub sandbox: Option<sable_core::config::SandboxSpec>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,6 +337,13 @@ pub struct InstallRequest {
     pub target_dir: Option<Utf8PathBuf>,
     pub inputs: BTreeMap<String, String>,
     pub files: BTreeMap<String, Utf8PathBuf>,
+    #[serde(default)]
+    pub sandbox: Option<sable_core::config::SandboxSpec>,
+    /// Optional display environment forwarded by the invoking UI/CLI (`WAYLAND_DISPLAY`,
+    /// `XDG_RUNTIME_DIR`, `DISPLAY`, `XAUTHORITY`) as a fallback when `sabled` started
+    /// without the graphical session environment imported.
+    #[serde(default)]
+    pub display_env: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

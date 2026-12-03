@@ -282,9 +282,6 @@ pub(crate) fn runner_sandbox_notice(runner: &RunnerKind) -> Option<&'static str>
         RunnerKind::Flatpak => Some(
             "Flatpak already runs inside its own sandbox. Wrapping flatpak inside Bubblewrap is not supported.",
         ),
-        RunnerKind::ProtonUmu => Some(
-            "Bubblewrap sandboxing is not supported on Proton (umu-run) because pressure-vessel already creates an internal container. Use standalone Wine if outer Bubblewrap isolation is needed.",
-        ),
         _ => None,
     }
 }

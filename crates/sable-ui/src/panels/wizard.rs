@@ -48,6 +48,15 @@ pub struct WizardState {
     pub done: Option<String>,
     /// Token identifying an in-flight import started from this wizard instance.
     pub import_token: Option<u64>,
+    /// UAC-style "Lockout recommended" confirmation screen shown before running/adding a Windows `.exe`/`.msi`.
+    pub lockout_prompt: bool,
+    /// Defaults to `true` when the Lockout prompt opens; user must manually disable it to run unprotected.
+    pub lockout_enabled: bool,
+    /// Whether host X11 should be blocked inside Lockout (auto-enabled on Wayland sessions).
+    pub lockout_block_x11: bool,
+    /// Whether the game folder should be mounted read-only (defaults `false` for local `.exe`
+    /// so portable games can save next to their executable, and `true` for setup installers).
+    pub lockout_read_only_game_dir: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +78,11 @@ pub enum WizardMsg {
     Picked(Option<String>),
     Detected(Result<ExecutableInfo, String>),
     Submit,
+    LockoutToggle(bool),
+    LockoutBlockX11(bool),
+    LockoutReadOnlyGameDir(bool),
+    LockoutBack,
+    LockoutConfirm,
     Started(Result<String, String>),
     Added(Result<String, String>),
     Answer(Option<String>),
@@ -76,18 +90,105 @@ pub enum WizardMsg {
     Import(ImportSource),
 }
 
-fn install_task(client: Arc<Client>, source: InstallSource) -> Task<Message> {
+pub fn is_windows_executable(path: &str, runner: &str, detected: Option<&ExecutableInfo>) -> bool {
+    if matches!(runner, "proton-umu" | "wine") {
+        return true;
+    }
+    if detected.is_some_and(|i| i.kind.starts_with("windows") || i.installer.is_some()) {
+        return true;
+    }
+    let lower = path.trim().to_ascii_lowercase();
+    [".exe", ".msi", ".bat", ".cmd"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn wayland_available() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+fn client_display_env() -> std::collections::BTreeMap<String, String> {
+    [
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        "XAUTHORITY",
+    ]
+    .into_iter()
+    .filter_map(|k| {
+        std::env::var(k)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| (k.to_string(), v))
+    })
+    .collect()
+}
+
+fn install_task(
+    client: Arc<Client>,
+    source: InstallSource,
+    sandbox: Option<sable_core::config::SandboxSpec>,
+) -> Task<Message> {
     let req = InstallRequest {
         source,
         version: None,
         target_dir: None,
         inputs: Default::default(),
         files: Default::default(),
+        sandbox,
+        display_env: client_display_env(),
     };
     wiz_task(
         async move { client.install(req).await.map_err(err) },
         WizardMsg::Started,
     )
+}
+
+fn submit_add_local(
+    client: Arc<Client>,
+    w: &WizardState,
+    sandbox: Option<sable_core::config::SandboxSpec>,
+) -> Task<Message> {
+    let runner = if !w.runner.is_empty() {
+        w.runner.clone()
+    } else if is_windows_executable(&w.path, &w.runner, w.detected.as_ref()) {
+        "proton-umu".into()
+    } else {
+        "linux-native".into()
+    };
+    let spec = AddLocalGame {
+        title: w.title.trim().into(),
+        executable: w.path.trim().into(),
+        runner,
+        platform: None,
+        args: sable_installer_args(&w.args),
+        working_dir: None,
+        install_dir: None,
+        sandbox,
+    };
+    wiz_task(
+        async move {
+            client
+                .add_local_game(spec)
+                .await
+                .map(|d| d.game.slug)
+                .map_err(err)
+        },
+        WizardMsg::Added,
+    )
+}
+
+fn submit_setup(
+    client: Arc<Client>,
+    w: &WizardState,
+    sandbox: Option<sable_core::config::SandboxSpec>,
+) -> Task<Message> {
+    let source = InstallSource::Setup {
+        path: w.path.trim().into(),
+        title: Some(w.title.trim().to_string()).filter(|t| !t.is_empty()),
+        runner: Some(w.runner.clone()).filter(|r| r == "wine" || r == "proton-umu"),
+    };
+    install_task(client, source, sandbox)
 }
 
 pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
@@ -108,6 +209,7 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
         Cancel => {
             w.open = false;
             w.prompt = None;
+            w.lockout_prompt = false;
             if let (Some(task_id), Some(c)) = (w.task.clone(), app.client.clone())
                 && w.done.is_none()
                 && w.error.is_none()
@@ -119,6 +221,7 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
             w.open = true;
             w.kind = kind;
             w.error = None;
+            w.lockout_prompt = false;
             if kind != WizardKind::Import {
                 w.import_token = None;
                 if w.task.is_none() {
@@ -171,9 +274,6 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
         }
         Detected(Err(e)) | Started(Err(e)) | Added(Err(e)) => w.error = Some(e),
         Submit => {
-            let Some(c) = app.client.clone() else {
-                return Task::none();
-            };
             w.error = None;
             match w.kind {
                 WizardKind::AddLocal => {
@@ -181,43 +281,34 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
                         w.error = Some("Choose an executable and give the game a title".into());
                         return Task::none();
                     }
-                    let spec = AddLocalGame {
-                        title: w.title.trim().into(),
-                        executable: w.path.trim().into(),
-                        runner: if w.runner.is_empty() {
-                            "linux-native".into()
-                        } else {
-                            w.runner.clone()
-                        },
-                        platform: None,
-                        args: sable_installer_args(&w.args),
-                        working_dir: None,
-                        install_dir: None,
+                    if is_windows_executable(&w.path, &w.runner, w.detected.as_ref()) {
+                        w.lockout_prompt = true;
+                        w.lockout_enabled = true;
+                        w.lockout_block_x11 = wayland_available();
+                        // Default read_only_game_dir off for local .exe so portable games can save next to the exe.
+                        w.lockout_read_only_game_dir = false;
+                        return Task::none();
+                    }
+                    let Some(c) = app.client.clone() else {
+                        return Task::none();
                     };
-                    return wiz_task(
-                        async move {
-                            c.add_local_game(spec)
-                                .await
-                                .map(|d| d.game.slug)
-                                .map_err(err)
-                        },
-                        Added,
-                    );
+                    return submit_add_local(c, w, None);
                 }
                 WizardKind::Setup => {
-                    let path = w.path.trim();
-                    if path.is_empty() {
+                    if w.path.trim().is_empty() {
                         w.error = Some("Choose the setup program".into());
                         return Task::none();
                     }
-                    let source = InstallSource::Setup {
-                        path: path.into(),
-                        title: Some(w.title.trim().to_string()).filter(|t| !t.is_empty()),
-                        runner: Some(w.runner.clone()).filter(|r| r == "wine" || r == "proton-umu"),
-                    };
-                    return install_task(c, source);
+                    w.lockout_prompt = true;
+                    w.lockout_enabled = true;
+                    w.lockout_block_x11 = wayland_available();
+                    w.lockout_read_only_game_dir = true;
+                    return Task::none();
                 }
                 WizardKind::InstallFile => {
+                    let Some(c) = app.client.clone() else {
+                        return Task::none();
+                    };
                     let p = w.path.trim().to_string();
                     let source = match p.strip_prefix("lutris:") {
                         Some(slug) => InstallSource::Lutris(slug.into()),
@@ -228,9 +319,40 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
                             return Task::none();
                         }
                     };
-                    return install_task(c, source);
+                    return install_task(c, source, None);
                 }
                 WizardKind::Choose | WizardKind::Import => {}
+            }
+        }
+        LockoutToggle(v) => {
+            w.lockout_enabled = v;
+        }
+        LockoutBlockX11(v) => {
+            w.lockout_block_x11 = v;
+        }
+        LockoutReadOnlyGameDir(v) => {
+            w.lockout_read_only_game_dir = v;
+        }
+        LockoutBack => {
+            w.lockout_prompt = false;
+            w.error = None;
+        }
+        LockoutConfirm => {
+            w.lockout_prompt = false;
+            w.error = None;
+            let Some(c) = app.client.clone() else {
+                return Task::none();
+            };
+            let sandbox = w.lockout_enabled.then(|| {
+                let mut sb = sable_core::config::SandboxSpec::lockout();
+                sb.block_x11 = w.lockout_block_x11;
+                sb.read_only_game_dir = w.lockout_read_only_game_dir;
+                sb
+            });
+            match w.kind {
+                WizardKind::AddLocal => return submit_add_local(c, w, sandbox),
+                WizardKind::Setup => return submit_setup(c, w, sandbox),
+                _ => {}
             }
         }
         Started(Ok(task)) => (w.task, w.progress) = (Some(task), Some("Starting".into())),

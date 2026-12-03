@@ -294,6 +294,12 @@ pub async fn add_local(daemon: &Daemon, spec: AddLocalGame) -> Result<GameDetail
         metadata: serde_json::json!({}),
     });
     entry.targets = vec![target];
+    if let Some(sb) = spec.sandbox {
+        entry.config = Some(ConfigPatch {
+            sandbox: Some(sb),
+            ..ConfigPatch::default()
+        });
+    }
     let stored = register_game(daemon, entry, true).await?;
     daemon.emit(Event::LibraryChanged {
         game: Some(stored.id),

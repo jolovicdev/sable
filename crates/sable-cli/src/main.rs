@@ -32,6 +32,12 @@ macro_rules! rpc {
     };
 }
 
+fn cli_lockout_spec(allow_x11: bool) -> sable_core::config::SandboxSpec {
+    let mut sb = sable_core::config::SandboxSpec::lockout();
+    sb.block_x11 = !allow_x11 && std::env::var_os("WAYLAND_DISPLAY").is_some();
+    sb
+}
+
 async fn run(cli: Cli) -> CliResult {
     let client = Client::connect_or_spawn().await?;
     match cli.command {
@@ -41,6 +47,7 @@ async fn run(cli: Cli) -> CliResult {
             runner,
             platform,
             working_dir,
+            lockout,
             args,
         } => {
             let spec = AddLocalGame {
@@ -51,6 +58,7 @@ async fn run(cli: Cli) -> CliResult {
                 args,
                 working_dir,
                 install_dir: None,
+                sandbox: lockout.then(|| cli_lockout_spec(false)),
             };
             let detail = client.add_local_game(spec).await?;
             println!("Added {} as {}", detail.game.title, detail.game.slug);
@@ -270,6 +278,7 @@ async fn run(cli: Cli) -> CliResult {
             dir,
             inputs,
             files,
+            lockout,
         } => {
             let (inputs, files) = (parse_kv(&inputs)?, parse_kv(&files)?);
             let path = absolute(Utf8PathBuf::from(&installer));
@@ -290,12 +299,28 @@ async fn run(cli: Cli) -> CliResult {
                 .into_iter()
                 .map(|(k, v)| (k, absolute(v.into())))
                 .collect();
+            let display_env = [
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "DISPLAY",
+                "XAUTHORITY",
+            ]
+            .into_iter()
+            .filter_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| (k.to_string(), v))
+            })
+            .collect();
             let req = InstallRequest {
                 source,
                 version,
                 target_dir: dir.map(absolute),
                 inputs,
                 files,
+                sandbox: lockout.then(|| cli_lockout_spec(false)),
+                display_env,
             };
             let task = client.install(req).await?;
             return watch_task(&client, events, task, TaskMode::Install).await;

@@ -66,6 +66,8 @@ exe = "$GAMEDIR/run"
             target_dir: None,
             inputs: Default::default(),
             files: Default::default(),
+            sandbox: None,
+            display_env: Default::default(),
         })
         .await
         .unwrap();
@@ -96,6 +98,7 @@ async fn add_local(client: &Client, title: &str, exe: &Utf8Path, runner: &str) -
             args: vec![],
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap()

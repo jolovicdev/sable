@@ -45,6 +45,9 @@ pub enum Command {
         platform: Option<String>,
         #[arg(long)]
         working_dir: Option<Utf8PathBuf>,
+        /// Isolate the game with Lockout mode (private home, no network, read-only game dir, X11 blocked on Wayland).
+        #[arg(long)]
+        lockout: bool,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -114,6 +117,9 @@ pub enum Command {
         inputs: Vec<String>,
         #[arg(long = "file", value_name = "ID=PATH")]
         files: Vec<String>,
+        /// Run the installer inside Lockout mode and keep Lockout enabled for the installed game.
+        #[arg(long)]
+        lockout: bool,
     },
     /// Store and service accounts: gog, itch, epic, amazon, steamgriddb, retroachievements, steam-web.
     #[command(subcommand)]
@@ -160,6 +166,19 @@ pub enum ConfigAction {
     Set { scope: String, patch: String },
     /// Remove a setting from a layer so it is inherited again (`env.NAME` for variables).
     Reset { scope: String, field: String },
+    /// Enable or disable the hardened Lockout sandbox profile on a layer (`global`, `runner:<runner>`, or a game).
+    Lockout {
+        scope: String,
+        /// Disable sandbox on this layer instead of enabling Lockout.
+        #[arg(long)]
+        off: bool,
+        /// Allow host X11 inside Lockout (for non-Wayland desktops).
+        #[arg(long, conflicts_with = "block_x11")]
+        allow_x11: bool,
+        /// Force blocking host X11 even if WAYLAND_DISPLAY is not set in the current shell.
+        #[arg(long)]
+        block_x11: bool,
+    },
 }
 
 #[derive(Subcommand)]

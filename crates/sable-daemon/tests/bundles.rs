@@ -38,6 +38,7 @@ async fn export_and_import_round_trip_with_files() {
             args: vec!["--fullscreen".into()],
             working_dir: None,
             install_dir: Some(game_dir.clone()),
+            sandbox: None,
         })
         .await
         .unwrap();

@@ -25,6 +25,7 @@ async fn add_game(client: &Client, title: &str, exe: Utf8PathBuf, args: &[&str])
             args: args.iter().map(|a| a.to_string()).collect(),
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap();

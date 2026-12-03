@@ -22,6 +22,7 @@ async fn report_hides_secret_environment_values() {
             args: vec![],
             working_dir: None,
             install_dir: None,
+            sandbox: None,
         })
         .await
         .unwrap()

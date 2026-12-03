@@ -150,10 +150,20 @@ pub struct SandboxSpec {
     pub read_only_game_dir: bool,
     #[serde(default = "default_true")]
     pub allow_controllers: bool,
+    /// Block host X11 (`/tmp/.X11-unix` and `XAUTHORITY`) to prevent keylogging and input-injection escapes.
+    /// Requires a Wayland session (native Wayland Wine/Proton or nested `gamescope`).
+    #[serde(default)]
+    pub block_x11: bool,
+    /// Run Windows setup installers (`setup.exe`, `.msi`, `wineboot`, `winetricks`) inside the sandbox.
+    #[serde(default)]
+    pub sandbox_installers: bool,
     #[serde(default)]
     pub extra_ro_binds: Vec<Utf8PathBuf>,
     #[serde(default)]
     pub extra_rw_binds: Vec<Utf8PathBuf>,
+    /// Additional host environment variable names to forward through `--clearenv`.
+    #[serde(default)]
+    pub pass_env: Vec<String>,
 }
 
 impl Default for SandboxSpec {
@@ -164,8 +174,11 @@ impl Default for SandboxSpec {
             isolate_home: true,
             read_only_game_dir: false,
             allow_controllers: true,
+            block_x11: false,
+            sandbox_installers: false,
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
+            pass_env: Vec::new(),
         }
     }
 }
@@ -185,12 +198,63 @@ pub struct SandboxPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_controllers: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_x11: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_installers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_ro_binds: Option<Vec<Utf8PathBuf>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_rw_binds: Option<Vec<Utf8PathBuf>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_env: Option<Vec<String>>,
+}
+
+impl SandboxPatch {
+    /// Patch that enables the full Lockout profile (preserving custom read-only binds
+    /// while clearing any extra writable host bind mounts).
+    pub fn lockout() -> Self {
+        Self {
+            enabled: Some(true),
+            isolate_network: Some(true),
+            isolate_home: Some(true),
+            read_only_game_dir: Some(true),
+            allow_controllers: Some(true),
+            block_x11: Some(true),
+            sandbox_installers: Some(true),
+            extra_ro_binds: None,
+            extra_rw_binds: Some(Vec::new()),
+            pass_env: None,
+        }
+    }
 }
 
 impl SandboxSpec {
+    /// Hardened Lockout preset for untrusted offline games and installers.
+    pub fn lockout() -> Self {
+        Self {
+            enabled: true,
+            isolate_network: true,
+            isolate_home: true,
+            read_only_game_dir: true,
+            allow_controllers: true,
+            block_x11: true,
+            sandbox_installers: true,
+            extra_ro_binds: Vec::new(),
+            extra_rw_binds: Vec::new(),
+            pass_env: Vec::new(),
+        }
+    }
+
+    /// Whether core Lockout isolation rules are active (without extra writable host binds).
+    pub fn is_lockout(&self) -> bool {
+        self.enabled
+            && self.isolate_network
+            && self.isolate_home
+            && self.read_only_game_dir
+            && self.sandbox_installers
+            && self.extra_rw_binds.is_empty()
+    }
+
     pub fn apply_patch(&mut self, patch: &SandboxPatch) {
         if let Some(v) = patch.enabled {
             self.enabled = v;
@@ -207,11 +271,20 @@ impl SandboxSpec {
         if let Some(v) = patch.allow_controllers {
             self.allow_controllers = v;
         }
+        if let Some(v) = patch.block_x11 {
+            self.block_x11 = v;
+        }
+        if let Some(v) = patch.sandbox_installers {
+            self.sandbox_installers = v;
+        }
         if let Some(v) = &patch.extra_ro_binds {
             self.extra_ro_binds = v.clone();
         }
         if let Some(v) = &patch.extra_rw_binds {
             self.extra_rw_binds = v.clone();
+        }
+        if let Some(v) = &patch.pass_env {
+            self.pass_env = v.clone();
         }
     }
 }
@@ -693,6 +766,38 @@ mod tests {
         let p = patch(|p| p.fsync = Some(false));
         assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"fsync":false}"#);
         assert!(serde_json::from_str::<ConfigPatch>(r#"{"fsnyc":false}"#).is_err());
+    }
+
+    #[test]
+    fn sandbox_lockout_preset_and_backwards_compatible_serde() {
+        let old: SandboxSpec =
+            serde_json::from_str(r#"{"enabled":true,"isolate_network":true}"#).unwrap();
+        assert!(old.enabled);
+        assert!(old.isolate_home);
+        assert!(old.isolate_network);
+        assert!(old.allow_controllers);
+        assert!(!old.block_x11);
+        assert!(!old.sandbox_installers);
+        assert!(!old.is_lockout());
+
+        let mut custom = SandboxSpec {
+            extra_ro_binds: vec!["/mods".into()],
+            extra_rw_binds: vec!["/host-rw".into()],
+            ..SandboxSpec::default()
+        };
+        custom.apply_patch(&SandboxPatch::lockout());
+        assert!(custom.is_lockout());
+        assert_eq!(custom.extra_ro_binds, vec![Utf8PathBuf::from("/mods")]);
+        assert!(custom.extra_rw_binds.is_empty());
+
+        // Adding an extra writable bind invalidates the Lockout badge.
+        custom.extra_rw_binds.push("/host-rw".into());
+        assert!(!custom.is_lockout());
+        custom.extra_rw_binds.clear();
+        // X11-allowed Lockout still counts as Lockout active.
+        custom.block_x11 = false;
+        assert!(custom.is_lockout());
+        assert!(SandboxSpec::lockout().is_lockout());
     }
 
     mod properties {

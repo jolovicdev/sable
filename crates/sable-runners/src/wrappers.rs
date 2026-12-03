@@ -11,15 +11,28 @@ pub struct Tools {
     pub mangohud: Option<camino::Utf8PathBuf>,
     pub gamemoderun: Option<camino::Utf8PathBuf>,
     pub bwrap: Option<camino::Utf8PathBuf>,
+    /// Cached probe result for nested `bwrap` user/PID namespaces (required for Proton `umu-run`).
+    /// `None` means unprobed (assumed supported in synthetic unit tests).
+    pub bwrap_nested: Option<bool>,
+    /// Cached probe result for `bwrap --clearenv` support (bubblewrap >= 0.5.0).
+    /// `None` means unprobed (assumed supported in synthetic unit tests).
+    pub bwrap_clearenv: Option<bool>,
 }
 
 impl Tools {
     pub fn detect() -> Self {
+        let bwrap = sable_wine::which("bwrap");
+        let bwrap_nested = bwrap
+            .as_deref()
+            .map(|b| crate::sandbox::probe_nested_bwrap(b).is_ok());
+        let bwrap_clearenv = bwrap.as_deref().map(crate::sandbox::probe_bwrap_clearenv);
         Self {
             gamescope: sable_wine::which("gamescope"),
             mangohud: sable_wine::which("mangohud"),
             gamemoderun: sable_wine::which("gamemoderun"),
-            bwrap: sable_wine::which("bwrap"),
+            bwrap,
+            bwrap_nested,
+            bwrap_clearenv,
         }
     }
 }
