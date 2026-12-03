@@ -920,3 +920,215 @@ pub async fn fetch_ra_achievements(
     }
     Ok(out)
 }
+
+fn json_localized_str(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Object(map) => {
+            if let Some(Value::String(s)) = map.get("english")
+                && !s.trim().is_empty()
+            {
+                return Some(s.trim().to_string());
+            }
+            map.values().find_map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn json_hidden(val: &Value) -> bool {
+    match val {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+        _ => false,
+    }
+}
+
+fn gse_icon_url(raw: Option<&str>, appid: &str) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return Some(raw.to_string());
+    }
+    if !raw.contains('/') && !raw.contains('\\') {
+        return Some(format!(
+            "https://shared.fastly.steamstatic.com/community_assets/images/apps/{appid}/{raw}"
+        ));
+    }
+    None
+}
+
+fn collect_gse_unlocks(prefix: &Utf8Path, appid: &str) -> HashMap<String, UnlockState> {
+    let mut unlocks: HashMap<String, UnlockState> = HashMap::new();
+    let users_dir = prefix.join("drive_c/users");
+    let Ok(users) = users_dir.read_dir_utf8() else {
+        return unlocks;
+    };
+    for user in users.flatten() {
+        let roaming = user.path().join("AppData/Roaming");
+        for emu_dir in ["GSE Saves", "Goldberg SteamEmu Saves"] {
+            let path = roaming.join(emu_dir).join(appid).join("achievements.json");
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            for (key, entry) in map {
+                let ts = entry["earned_time"].as_i64().filter(|&t| t > 0);
+                let unlocked = entry["earned"].as_bool().unwrap_or(false) || ts.is_some();
+                unlocks
+                    .entry(key.to_ascii_lowercase())
+                    .or_default()
+                    .merge(unlocked, ts);
+            }
+        }
+    }
+    unlocks
+}
+
+/// Reads achievement definitions from a local Goldberg/GSE `steam_settings/achievements.json`
+/// and merges unlock state from `<prefix>/drive_c/users/*/AppData/Roaming/{GSE Saves,Goldberg SteamEmu Saves}/<appid>/achievements.json`.
+/// Fails soft and returns an empty vector if no schema file is present.
+pub fn read_gse_local_achievements(
+    game_dirs: &[Utf8PathBuf],
+    prefix: Option<&Utf8Path>,
+    appid: &str,
+    game_id: GameId,
+) -> Vec<Achievement> {
+    let schema = game_dirs.iter().find_map(|dir| {
+        let path = dir.join("steam_settings/achievements.json");
+        let bytes = std::fs::read(&path).ok()?;
+        serde_json::from_slice::<Value>(&bytes).ok()
+    });
+    let Some(Value::Array(entries)) = schema else {
+        return Vec::new();
+    };
+    let unlocks = prefix
+        .map(|p| collect_gse_unlocks(p, appid))
+        .unwrap_or_default();
+
+    entries
+        .iter()
+        .filter_map(|item| {
+            let external_id = json_str(item, "name")?.trim().to_string();
+            if external_id.is_empty() {
+                return None;
+            }
+            let name =
+                json_localized_str(&item["displayName"]).unwrap_or_else(|| external_id.clone());
+            let description = json_localized_str(&item["description"]);
+            let hidden = json_hidden(&item["hidden"]);
+            let state = unlocks.get(&external_id.to_ascii_lowercase());
+            let unlocked = state.is_some_and(|s| s.unlocked);
+            let unlocked_at = state.and_then(|s| s.unlocked_at);
+            let icon_key = if unlocked { "icon" } else { "icongray" };
+            let icon_url = gse_icon_url(json_str(item, icon_key), appid)
+                .or_else(|| gse_icon_url(json_str(item, "icon"), appid));
+            Some(Achievement {
+                game_id,
+                provider: "steam".into(),
+                external_id,
+                name,
+                description,
+                icon_url,
+                unlocked,
+                unlocked_at,
+                rarity_percent: None,
+                hidden,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_gse_schema_and_merges_unlocks() {
+        let tmp = tempfile::tempdir().ok();
+        let Some(tmp) = tmp else {
+            panic!("tempdir failed");
+        };
+        let root = Utf8PathBuf::try_from(tmp.path().to_path_buf()).ok();
+        let Some(root) = root else {
+            panic!("utf8 path failed");
+        };
+        let game_dir = root.join("game");
+        let settings = game_dir.join("steam_settings");
+        assert!(std::fs::create_dir_all(&settings).is_ok());
+        assert!(
+            std::fs::write(
+                settings.join("achievements.json"),
+                r#"[
+                    {
+                        "name": "ACH_1",
+                        "displayName": "First Blood",
+                        "description": "Defeat the first boss.",
+                        "hidden": 0,
+                        "icon": "https://example.invalid/1.jpg",
+                        "icongray": "https://example.invalid/1_gray.jpg"
+                    },
+                    {
+                        "name": "ACH_2",
+                        "displayName": { "english": "Secret Path" },
+                        "description": { "english": "Find the hidden room." },
+                        "hidden": 1,
+                        "icon": "abc.jpg",
+                        "icongray": "abc_gray.jpg"
+                    }
+                ]"#,
+            )
+            .is_ok()
+        );
+
+        let prefix = root.join("prefix");
+        let saves = prefix.join("drive_c/users/steamuser/AppData/Roaming/GSE Saves/2638890");
+        assert!(std::fs::create_dir_all(&saves).is_ok());
+        assert!(
+            std::fs::write(
+                saves.join("achievements.json"),
+                r#"{
+                    "ACH_1": { "earned": true, "earned_time": 1796200000 },
+                    "ACH_2": { "earned": false, "earned_time": 0 }
+                }"#,
+            )
+            .is_ok()
+        );
+
+        let items = read_gse_local_achievements(
+            std::slice::from_ref(&game_dir),
+            Some(prefix.as_path()),
+            "2638890",
+            GameId::new(),
+        );
+        assert_eq!(items.len(), 2);
+
+        assert_eq!(items[0].external_id, "ACH_1");
+        assert_eq!(items[0].name, "First Blood");
+        assert_eq!(items[0].description.as_deref(), Some("Defeat the first boss."));
+        assert!(items[0].unlocked);
+        assert_eq!(items[0].unlocked_at, Some(1_796_200_000));
+        assert!(!items[0].hidden);
+        assert_eq!(items[0].icon_url.as_deref(), Some("https://example.invalid/1.jpg"));
+
+        assert_eq!(items[1].external_id, "ACH_2");
+        assert_eq!(items[1].name, "Secret Path");
+        assert!(!items[1].unlocked);
+        assert_eq!(items[1].unlocked_at, None);
+        assert!(items[1].hidden);
+        assert_eq!(
+            items[1].icon_url.as_deref(),
+            Some("https://shared.fastly.steamstatic.com/community_assets/images/apps/2638890/abc_gray.jpg")
+        );
+    }
+}
