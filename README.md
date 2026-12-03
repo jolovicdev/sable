@@ -238,7 +238,7 @@ cargo test --workspace
 Build release artifacts locally (`.tar.gz`, `.deb`, and `SHA256SUMS` under `dist/`):
 
 ```sh
-tools/package-release.sh 0.1.4
+tools/package-release.sh 0.1.5
 ```
 
 ## License
