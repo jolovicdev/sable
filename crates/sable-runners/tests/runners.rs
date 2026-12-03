@@ -1600,18 +1600,21 @@ fn resolve_sandbox_home_global_isolation_and_prepare_tool_sandboxing() {
         proton_tool.effective_home.as_deref(),
         Some(global_sb_home.join("x-game").as_path())
     );
-    assert_eq!(
-        proton_tool.spec.env["UMU_FOLDERS_PATH"].as_deref(),
-        Some(fx.data.join("umu").as_str())
+    assert!(proton_tool.spec.env.is_empty());
+    assert!(
+        proton_tool
+            .spec
+            .args
+            .windows(3)
+            .any(|w| { w == ["--setenv", "UMU_FOLDERS_PATH", fx.data.join("umu").as_str(),] })
     );
-    let expected_per_game_umu = global_sb_home.join("x-game/.local/share/sable-umu");
-    assert!(proton_tool.spec.args.windows(3).any(|w| {
-        w == [
-            "--bind",
-            expected_per_game_umu.as_str(),
-            fx.data.join("umu").as_str(),
-        ]
-    }));
+    assert!(
+        proton_tool
+            .spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--tmpfs", fx.data.join("umu").as_str()])
+    );
 }
 
 #[test]
@@ -2065,23 +2068,22 @@ fn lockout_proton_umu_bwrap_mounts_umu_folders_offline_env_and_auto_wayland() {
         "block_x11 must not mount /tmp/.X11-unix"
     );
     let umu_dir = fx.data.join("umu");
-    let per_game_umu = fx.data.join("sandboxes/x-game/.local/share/sable-umu");
-    // Shared host UMU directory must NEVER be mounted writable; a per-game writable overlay
-    // is mounted at UMU_FOLDERS_PATH with shared runtime entries overlaid read-only.
+    // Shared host UMU directory (and any game-writable dir inside sandbox_home) must NEVER
+    // be mounted writable; mount an ephemeral tmpfs at UMU_FOLDERS_PATH with shared entries RO.
     assert!(
         !launch
             .spec
             .args
             .windows(3)
-            .any(|w| w[0] == "--bind" && w[1] == umu_dir.as_str() && w[2] == umu_dir.as_str()),
-        "shared UMU directory must never be mounted writable"
+            .any(|w| w[0] == "--bind" && w[2] == umu_dir.as_str()),
+        "UMU directory must never be bind-mounted writable"
     );
     assert!(
         launch
             .spec
             .args
-            .windows(3)
-            .any(|w| { w == ["--bind", per_game_umu.as_str(), umu_dir.as_str()] })
+            .windows(2)
+            .any(|w| w == ["--tmpfs", umu_dir.as_str()])
     );
     assert!(launch.spec.args.windows(3).any(|w| {
         w == [
@@ -2090,21 +2092,23 @@ fn lockout_proton_umu_bwrap_mounts_umu_folders_offline_env_and_auto_wayland() {
             shared_steamrt.as_str(),
         ]
     }));
-    assert_eq!(
-        launch
-            .spec
-            .env
-            .get("UMU_RUNTIME_UPDATE")
-            .and_then(Option::as_deref),
-        Some("0")
+    assert!(
+        launch.spec.env.is_empty(),
+        "outer bwrap host process must not receive game/recipe env vars"
     );
-    assert_eq!(
+    assert!(
         launch
             .spec
-            .env
-            .get("PROTON_ENABLE_WAYLAND")
-            .and_then(Option::as_deref),
-        Some("1")
+            .args
+            .windows(3)
+            .any(|w| w == ["--setenv", "UMU_RUNTIME_UPDATE", "0"])
+    );
+    assert!(
+        launch
+            .spec
+            .args
+            .windows(3)
+            .any(|w| w == ["--setenv", "PROTON_ENABLE_WAYLAND", "1"])
     );
 
     // With gamescope enabled, PROTON_ENABLE_WAYLAND is not forced (gamescope provides private XWayland).
@@ -2123,7 +2127,14 @@ fn lockout_proton_umu_bwrap_mounts_umu_folders_offline_env_and_auto_wayland() {
     );
     let gs_ctx = fx.ctx(Some(&umu), None);
     let gs_launch = prepare(&game, &target, gs_cfg, &gs_ctx, Some(&plan), None).unwrap();
-    assert!(!gs_launch.spec.env.contains_key("PROTON_ENABLE_WAYLAND"));
+    assert!(gs_launch.spec.env.is_empty());
+    assert!(
+        !gs_launch
+            .spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--setenv", "PROTON_ENABLE_WAYLAND"])
+    );
     assert!(
         gs_launch
             .spec
@@ -2328,12 +2339,9 @@ fn real_nested_bwrap_lockout_hides_home_blocks_x11_and_isolates_network() {
     );
     assert!(sandbox_home.join("inside_nested_ok").exists());
     assert!(!host_home.join("inside_nested_ok").exists());
-    assert!(
-        sandbox_home
-            .join(".local/share/sable-umu/umu_var_ok")
-            .exists()
-    );
+    // Ephemeral tmpfs at UMU_FOLDERS_PATH never persists writes onto host UMU or sandbox_home.
     assert!(!umu_dir.join("umu_var_ok").exists());
+    assert!(!sandbox_home.join(".local/share/sable-umu").exists());
     assert_eq!(
         std::fs::read_to_string(shared_steamrt.join("run")).unwrap(),
         "legit-runtime"
@@ -2362,8 +2370,10 @@ fn sandbox_rejects_forged_socket_envs_non_sockets_audio_off_and_broad_downloads_
     std::fs::write(xdg_dir.join("fake-wayland"), "not-a-socket").unwrap();
     std::fs::write(xdg_dir.join("fake-pw"), "not-a-socket").unwrap();
 
-    // Even if an untrusted recipe sets forged socket/cookie env vars pointing at ~/.ssh,
-    // wrap_with_bwrap must ignore spec.env for socket resolution and verify file types.
+    // Even if an untrusted recipe sets forged socket/cookie env vars pointing at ~/.ssh
+    // AND sets LD_PRELOAD, wrap_with_bwrap must ignore spec.env for socket resolution,
+    // verify file types, keep LD_PRELOAD out of outer bwrap's host env, and isolate
+    // ~/Downloads even when passed as install_dir.
     let host_env = BTreeMap::from([
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("XDG_RUNTIME_DIR".into(), xdg_dir.to_string()),
@@ -2381,6 +2391,7 @@ fn sandbox_rejects_forged_socket_envs_non_sockets_audio_off_and_broad_downloads_
     spec.set_env("PULSE_COOKIE", ssh_dir.join("id_ed25519").as_str());
     spec.set_env("XAUTHORITY", ssh_dir.join("id_ed25519").as_str());
     spec.set_env("XDG_RUNTIME_DIR", ssh_dir.as_str());
+    spec.set_env("LD_PRELOAD", "/tmp/evil.so");
 
     let sb = SandboxSpec {
         enabled: true,
@@ -2397,7 +2408,9 @@ fn sandbox_rejects_forged_socket_envs_non_sockets_audio_off_and_broad_downloads_
         host_home: &host_home,
         sandbox_home: Some(&sandbox_home),
         host_env: &host_env,
-        install_dir: None,
+        // Intentionally pass ~/Downloads as install_dir to prove sandbox.rs itself
+        // refuses to expose a broad personal folder even if a caller passes it.
+        install_dir: Some(&downloads_dir),
         working_dir: &downloads_dir,
         executable: &setup_exe,
         prefix: None,
@@ -2410,10 +2423,16 @@ fn sandbox_rejects_forged_socket_envs_non_sockets_audio_off_and_broad_downloads_
         reaper: None,
     };
     let wrapped =
-        sandbox::wrap_with_bwrap(Utf8Path::new("/usr/bin/bwrap"), spec, &sb, &ctx).unwrap();
+        sandbox::wrap_with_bwrap(Utf8Path::new("/usr/bin/bwrap"), spec.clone(), &sb, &ctx).unwrap();
     let args = &wrapped.args;
 
-    // None of ~/.ssh, fake-wayland, fake-pw, or /dev/snd may be bound.
+    // Outer bwrap host process environment must be empty (no LD_PRELOAD on host bwrap!).
+    assert!(
+        wrapped.env.is_empty(),
+        "outer bwrap process must not receive recipe/game env vars"
+    );
+
+    // None of ~/.ssh, fake-wayland, fake-pw, or /dev/snd may be bound or setenv'd.
     assert!(!args.iter().any(|a| a.contains(".ssh")));
     assert!(!args.iter().any(|a| a.contains("fake-wayland")));
     assert!(!args.iter().any(|a| a.contains("fake-pw")));
@@ -2433,5 +2452,16 @@ fn sandbox_rejects_forged_socket_envs_non_sockets_audio_off_and_broad_downloads_
     assert!(
         args.windows(3)
             .any(|w| w == ["--ro-bind", setup_exe.as_str(), setup_exe.as_str()])
+    );
+
+    // Symlink sandbox_home must be refused before mounting.
+    let symlink_home = root.join("symlink_sandbox_home");
+    std::os::unix::fs::symlink(&ssh_dir, &symlink_home).unwrap();
+    let symlink_ctx = SandboxMountContext {
+        sandbox_home: Some(&symlink_home),
+        ..ctx
+    };
+    assert!(
+        sandbox::wrap_with_bwrap(Utf8Path::new("/usr/bin/bwrap"), spec, &sb, &symlink_ctx).is_err()
     );
 }

@@ -935,6 +935,11 @@ pub fn wrap_with_bwrap(
         let sandbox_home = norm_sandbox_home.as_deref().ok_or_else(|| {
             SableError::invalid("sandbox_home path is required when isolate_home is enabled")
         })?;
+        if std::fs::symlink_metadata(sandbox_home.as_std_path())
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(SableError::invalid("sandbox_home must not be a symlink"));
+        }
         std::fs::create_dir_all(sandbox_home)?;
         for sub in [".config", ".local/share", ".cache", ".local/state"] {
             std::fs::create_dir_all(sandbox_home.join(sub))?;
@@ -1102,9 +1107,13 @@ pub fn wrap_with_bwrap(
 
     // Collect game/prefix/working/exe directory mounts and sort shallowest-to-deepest so nested
     // mounts (e.g. prefix inside install_dir or vice versa) never shadow each other.
-    let install_dir_bindable = norm_install_dir
-        .as_deref()
-        .filter(|d| !is_system_mounted(d) && !is_virtual_or_tmp_root(d));
+    // Never bind-mount a broad personal folder (e.g. ~/Downloads) as a directory under isolate_home
+    // even if a caller passes it as install_dir.
+    let install_dir_bindable = norm_install_dir.as_deref().filter(|d| {
+        !is_system_mounted(d)
+            && !is_virtual_or_tmp_root(d)
+            && !(sandbox.isolate_home && is_broad_user_dir(d, &norm_host_home))
+    });
     let working_covers_home = norm_host_home.starts_with(&norm_working_dir)
         && (sandbox.isolate_home || norm_working_dir != norm_host_home);
     let working_is_broad = sandbox.isolate_home
@@ -1212,36 +1221,36 @@ pub fn wrap_with_bwrap(
     {
         push_bind(&mut args, "--ro-bind", rt.as_str(), rt.as_str());
     }
-    // Never mount the shared host UMU runtime directory writable: give each sandboxed game
-    // or installer its own writable per-sandbox UMU overlay with shared runtime entries RO.
+    // Never mount the shared host UMU directory (or any game-controlled path inside
+    // sandbox_home) writable: mount an ephemeral tmpfs at UMU_FOLDERS_PATH and overlay
+    // existing non-symlink shared runtime entries read-only on top.
     if let Some(umu_dir) = norm_umu_folders.as_deref()
         && !is_system_mounted(umu_dir)
         && !is_virtual_or_tmp_root(umu_dir)
         && !(sandbox.isolate_home && norm_host_home.starts_with(umu_dir))
     {
         std::fs::create_dir_all(umu_dir)?;
-        if sandbox.isolate_home {
-            let per_game_umu = effective_home.join(".local/share/sable-umu");
-            std::fs::create_dir_all(&per_game_umu)?;
-            push_bind(&mut args, "--bind", per_game_umu.as_str(), umu_dir.as_str());
-            if let Ok(entries) = std::fs::read_dir(umu_dir.as_std_path()) {
-                let mut children: Vec<Utf8PathBuf> = entries
-                    .flatten()
-                    .filter_map(|e| Utf8PathBuf::from_path_buf(e.path()).ok())
-                    .filter(|p| {
-                        !p.file_name()
-                            .is_some_and(|n| n.ends_with(".lock") || n.starts_with('.'))
-                    })
-                    .collect();
-                children.sort();
-                for child in children {
-                    push_bind(&mut args, "--ro-bind", child.as_str(), child.as_str());
-                }
+        push_flag(&mut args, "--tmpfs", umu_dir.as_str());
+        if let Ok(entries) = std::fs::read_dir(umu_dir.as_std_path()) {
+            let mut children: Vec<Utf8PathBuf> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let sym = std::fs::symlink_metadata(e.path()).ok()?;
+                    if sym.file_type().is_symlink() {
+                        return None;
+                    }
+                    Utf8PathBuf::from_path_buf(e.path()).ok()
+                })
+                .filter(|p| {
+                    !p.file_name()
+                        .is_some_and(|n| n.ends_with(".lock") || n.starts_with('.'))
+                })
+                .collect();
+            children.sort();
+            for child in children {
+                push_bind(&mut args, "--ro-bind", child.as_str(), child.as_str());
             }
-        } else {
-            push_bind(&mut args, "--ro-bind", umu_dir.as_str(), umu_dir.as_str());
         }
-        spec.set_env("UMU_FOLDERS_PATH", umu_dir.as_str());
         push_bind(&mut args, "--setenv", "UMU_FOLDERS_PATH", umu_dir.as_str());
         if sandbox.isolate_network {
             for (k, v) in [
@@ -1249,7 +1258,6 @@ pub fn wrap_with_bwrap(
                 ("UMU_HTTP_RETRIES", "0"),
                 ("UMU_HTTP_TIMEOUT", "1"),
             ] {
-                spec.set_env(k, v);
                 push_bind(&mut args, "--setenv", k, v);
             }
         }
@@ -1259,7 +1267,7 @@ pub fn wrap_with_bwrap(
     if let Some(p) = norm_prefix.as_deref() {
         allowed_roots.push(p);
     }
-    if let Some(d) = norm_install_dir.as_deref() {
+    if let Some(d) = install_dir_bindable {
         allowed_roots.push(d);
     }
     let already_writable =
@@ -1479,6 +1487,11 @@ pub fn wrap_with_bwrap(
     if let Some(reaper) = norm_reaper.as_deref() {
         spec = spec.wrap(reaper.as_str(), vec!["--reap".into(), "--".into()]);
     }
+
+    // All intended environment variables have been copied into bwrap's `--setenv` args
+    // after `--clearenv`. Clear `spec.env` so untrusted recipe/game variables (such as
+    // `LD_PRELOAD` or `LD_LIBRARY_PATH`) never affect the outer host `bwrap` process.
+    spec.env.clear();
 
     Ok(spec.wrap(bwrap.as_str(), args))
 }
