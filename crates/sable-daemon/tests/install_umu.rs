@@ -181,10 +181,24 @@ if [ "${UMU_RUNTIME_UPDATE:-}" != "0" ]; then
     echo "LEAK: UMU_RUNTIME_UPDATE was not 0" >&2
     exit 92
 fi
-# Host D-Bus and SSH agent must be stripped.
-if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || [ -n "${SSH_AUTH_SOCK:-}" ]; then
-    echo "LEAK: host agent env leaked" >&2
+# Host D-Bus, SSH agent, and arbitrary daemon secrets must all be stripped via --clearenv.
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || [ -n "${SSH_AUTH_SOCK:-}" ] || [ -n "${OPENAI_API_KEY:-}" ]; then
+    echo "LEAK: host secret env leaked" >&2
     exit 93
+fi
+# Shared UMU runtime entry must be readable but strictly read-only.
+if [ "$(cat "$UMU_FOLDERS_PATH/steamrt3/entry")" != "legit-steamrt" ]; then
+    echo "MISSING: shared steamrt3 entry not visible" >&2
+    exit 95
+fi
+if sh -c 'echo trojan > "$1/steamrt3/entry"' _ "$UMU_FOLDERS_PATH" 2>/dev/null; then
+    echo "LEAK: shared UMU runtime was writable" >&2
+    exit 96
+fi
+# Host audio devices must NOT be mounted into untrusted installers.
+if [ -e /dev/snd ]; then
+    echo "LEAK: /dev/snd exposed to installer" >&2
+    exit 97
 fi
 mkdir -p "$WINEPREFIX/drive_c/Games/LockedGame"
 : > "$WINEPREFIX/system.reg"
@@ -192,10 +206,19 @@ mkdir -p "$WINEPREFIX/drive_c/Games/LockedGame"
 case "${1:-}" in
     wineboot) exit 0 ;;
     *)
-        # The setup source directory must be mounted read-only!
         setup_dir=$(dirname "$1")
-        if touch "$setup_dir/pwned.txt" 2>/dev/null; then
-            echo "LEAK: setup source dir was writable" >&2
+        # Unrelated personal files in ~/Downloads must be completely invisible!
+        if [ -e "$setup_dir/bank-statement.pdf" ]; then
+            echo "LEAK: unrelated file in Downloads visible inside installer sandbox" >&2
+            exit 98
+        fi
+        # Companion installer payload (*.bin) must remain readable and read-only!
+        if [ "$(cat "$setup_dir/fg-01.bin")" != "repack-payload" ]; then
+            echo "MISSING: fg-01.bin companion payload unreadable" >&2
+            exit 99
+        fi
+        if sh -c 'echo corrupt > "$1/fg-01.bin"' _ "$setup_dir" 2>/dev/null; then
+            echo "LEAK: fg-01.bin was writable" >&2
             exit 94
         fi
         printf 'MZ\0\0locked' > "$WINEPREFIX/drive_c/Games/LockedGame/LockedGame.exe"
@@ -206,10 +229,20 @@ esac
     std::fs::write(&umu_bin, script).unwrap();
     std::fs::set_permissions(&umu_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Plant host secret in daemon's real HOME.
+    // Plant shared UMU runtime asset that must stay read-only across all games.
+    let shared_steamrt = env.root.join("data/sable/umu/steamrt3");
+    std::fs::create_dir_all(&shared_steamrt).unwrap();
+    std::fs::write(shared_steamrt.join("entry"), "legit-steamrt").unwrap();
+
+    // Plant host secrets in daemon's real HOME and ~/Downloads.
     let home_dir = env.root.join("home");
-    std::fs::create_dir_all(&home_dir).unwrap();
+    let downloads_dir = home_dir.join("Downloads");
+    std::fs::create_dir_all(&downloads_dir).unwrap();
     std::fs::write(home_dir.join("host-secret.txt"), "wallet-seed").unwrap();
+    std::fs::write(downloads_dir.join("bank-statement.pdf"), "private-bank-pdf").unwrap();
+    std::fs::write(downloads_dir.join("fg-01.bin"), "repack-payload").unwrap();
+    let setup_exe = downloads_dir.join("setup.exe");
+    std::fs::write(&setup_exe, b"MZ\0\0Inno Setup Setup Data (6.0)").unwrap();
 
     let lib_dir = env.root.join("games");
     std::fs::create_dir_all(&lib_dir).unwrap();
@@ -217,12 +250,9 @@ esac
         "SABLE_LIBRARY_DIR".into(),
         lib_dir.to_string_lossy().into_owned(),
     ));
+    env.extra_env
+        .push(("OPENAI_API_KEY".into(), "sk-daemon-secret".into()));
     env.start_daemon();
-
-    let setup_dir = env.root.join("downloads/repack");
-    std::fs::create_dir_all(&setup_dir).unwrap();
-    let setup_exe = setup_dir.join("setup.exe");
-    std::fs::write(&setup_exe, b"MZ\0\0Inno Setup Setup Data (6.0)").unwrap();
 
     let mut lockout = sable_core::config::SandboxSpec::lockout();
     // Headless test env has no WAYLAND_DISPLAY.
@@ -265,7 +295,10 @@ esac
 
     assert_eq!(error, None, "Lockout setup install failed unexpectedly");
     assert_eq!(game.as_deref(), Some("locked-game"));
-    assert!(!setup_dir.join("pwned.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(shared_steamrt.join("entry")).unwrap(),
+        "legit-steamrt"
+    );
 
     // The newly installed game must have Lockout persisted on its game config layer.
     let resolved = match client

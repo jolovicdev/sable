@@ -1,7 +1,7 @@
 //! Bubblewrap (`bwrap`) sandboxing for game launches.
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use sable_core::ResolvedLaunchSpec;
@@ -31,6 +31,7 @@ pub struct SandboxMountContext<'a> {
     pub save_paths: &'a [String],
     pub mangohud_conf: Option<&'a Utf8Path>,
     pub ntsync: bool,
+    pub allow_audio: bool,
     pub reaper: Option<&'a Utf8Path>,
 }
 
@@ -205,19 +206,183 @@ pub fn check_compatibility(
     }
 }
 
-fn env_lookup<'a>(
-    spec_env: &'a BTreeMap<String, Option<String>>,
-    host_env: &'a BTreeMap<String, String>,
-    key: &str,
-) -> Option<&'a str> {
-    match spec_env.get(key) {
-        Some(Some(val)) => (!val.is_empty()).then_some(val.as_str()),
-        Some(None) => None,
-        None => host_env
-            .get(key)
-            .map(String::as_str)
-            .filter(|v| !v.is_empty()),
+fn host_env_lookup<'a>(host_env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    host_env
+        .get(key)
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+}
+
+fn is_unix_socket(path: &Utf8Path) -> bool {
+    std::fs::metadata(path.as_std_path()).is_ok_and(|m| m.file_type().is_socket())
+}
+
+fn is_regular_file(path: &Utf8Path) -> bool {
+    std::fs::metadata(path.as_std_path()).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn safe_runtime_path(xdg: &Utf8Path, raw: &str) -> Option<Utf8PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
     }
+    let p = Utf8Path::new(raw);
+    if p.is_absolute() {
+        Some(normalize_path(p))
+    } else if p
+        .components()
+        .all(|c| matches!(c, Utf8Component::Normal(_)))
+    {
+        Some(normalize_path(&xdg.join(p)))
+    } else {
+        None
+    }
+}
+
+fn is_blocked_sandbox_env(key: &str, block_x11: bool, allow_audio: bool) -> bool {
+    if matches!(
+        key,
+        "DBUS_SESSION_BUS_ADDRESS"
+            | "DBUS_SYSTEM_BUS_ADDRESS"
+            | "SSH_AUTH_SOCK"
+            | "GPG_AGENT_INFO"
+            | "SESSION_MANAGER"
+            | "SYSTEMD_EXEC_PID"
+    ) {
+        return true;
+    }
+    if block_x11 && matches!(key, "DISPLAY" | "XAUTHORITY") {
+        return true;
+    }
+    if !allow_audio
+        && matches!(
+            key,
+            "PIPEWIRE_REMOTE"
+                | "PULSE_SERVER"
+                | "PULSE_COOKIE"
+                | "ALSA_CONFIG_PATH"
+                | "ALSA_PLUGIN_DIR"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn is_trusted_host_socket_env(key: &str) -> bool {
+    matches!(
+        key,
+        "XDG_RUNTIME_DIR"
+            | "WAYLAND_DISPLAY"
+            | "PIPEWIRE_REMOTE"
+            | "PULSE_SERVER"
+            | "PULSE_COOKIE"
+            | "XAUTHORITY"
+    )
+}
+
+fn is_allowed_host_env(key: &str, block_x11: bool, allow_audio: bool, isolate_home: bool) -> bool {
+    if is_blocked_sandbox_env(key, block_x11, allow_audio) {
+        return false;
+    }
+    if isolate_home
+        && matches!(
+            key,
+            "HOME" | "XDG_CONFIG_HOME" | "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "XDG_STATE_HOME"
+        )
+    {
+        return false;
+    }
+    if matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "TERM"
+            | "COLORTERM"
+            | "LANG"
+            | "LANGUAGE"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "LC_NUMERIC"
+            | "LC_TIME"
+            | "LC_COLLATE"
+            | "LC_MONETARY"
+            | "LC_MESSAGES"
+            | "LC_PAPER"
+            | "LC_NAME"
+            | "LC_ADDRESS"
+            | "LC_TELEPHONE"
+            | "LC_MEASUREMENT"
+            | "LC_IDENTIFICATION"
+            | "TZ"
+            | "TMPDIR"
+            | "XDG_RUNTIME_DIR"
+            | "XDG_SESSION_TYPE"
+            | "XDG_CURRENT_DESKTOP"
+            | "XDG_SESSION_DESKTOP"
+            | "XDG_SEAT"
+            | "XDG_VTNR"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_CACHE_HOME"
+            | "XDG_STATE_HOME"
+            | "GDK_BACKEND"
+            | "QT_QPA_PLATFORM"
+            | "QT_WAYLAND_DISABLE_WINDOWDECORATION"
+            | "ELECTRON_OZONE_PLATFORM_HINT"
+            | "MOZ_ENABLE_WAYLAND"
+            | "XCURSOR_THEME"
+            | "XCURSOR_SIZE"
+            | "XKB_DEFAULT_LAYOUT"
+            | "XKB_DEFAULT_VARIANT"
+            | "XKB_DEFAULT_OPTIONS"
+            | "DISPLAY"
+            | "ALSA_CONFIG_PATH"
+            | "ALSA_PLUGIN_DIR"
+            | "DRI_PRIME"
+            | "VDPAU_DRIVER"
+            | "GBM_BACKEND"
+            | "EGL_PLATFORM"
+            | "ENABLE_VKBASALT"
+            | "OBS_VKCAPTURE"
+    ) {
+        return true;
+    }
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "VK_", "MESA_", "RADV_", "AMD_", "ANV_", "INTEL_", "NV_", "__NV_", "__GL_", "__GLX_",
+        "__VK_", "LIBVA_", "WLR_", "MANGOHUD", "DXVK_", "VKD3D_", "PROTON_", "WINE", "UMU_",
+        "SDL_", "GAMEMODE",
+    ];
+    ALLOWED_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// Returns true if `dir` is the user's home directory, an ancestor, a shared root (`/tmp`),
+/// or a standard top-level user folder (`~/Downloads`, `~/Desktop`, `~/Documents`, etc.)
+/// that commonly holds unrelated sensitive personal files.
+pub fn is_broad_user_dir(dir: &Utf8Path, host_home: &Utf8Path) -> bool {
+    let norm_dir = normalize_path(dir);
+    let norm_home = normalize_path(host_home);
+    if norm_home.starts_with(&norm_dir) || is_virtual_or_tmp_root(&norm_dir) {
+        return true;
+    }
+    if norm_dir.parent() == Some(norm_home.as_path())
+        && let Some(name) = norm_dir.file_name()
+    {
+        return matches!(
+            name.to_ascii_lowercase().as_str(),
+            "downloads"
+                | "desktop"
+                | "documents"
+                | "pictures"
+                | "videos"
+                | "music"
+                | "public"
+                | "templates"
+        );
+    }
+    false
 }
 
 fn push_flag(args: &mut Vec<String>, flag: &str, val: impl Into<String>) {
@@ -596,12 +761,19 @@ pub fn wrap_with_bwrap(
         ));
     }
 
-    let xdg_runtime_dir = env_lookup(&spec.env, ctx.host_env, "XDG_RUNTIME_DIR").map(str::to_owned);
+    // Resolve host runtime/display/audio paths exclusively from trusted host_env so an
+    // untrusted recipe or game env override can never redirect bind mounts to host folders.
+    let xdg_runtime_dir = host_env_lookup(ctx.host_env, "XDG_RUNTIME_DIR")
+        .filter(|p| Utf8Path::new(p).is_absolute())
+        .map(str::to_owned);
     if sandbox.block_x11 {
-        let wayland_disp = env_lookup(&spec.env, ctx.host_env, "WAYLAND_DISPLAY");
+        let wayland_disp = host_env_lookup(ctx.host_env, "WAYLAND_DISPLAY");
         let wayland_ok = match wayland_disp {
             Some(w) if Utf8Path::new(w).is_absolute() => true,
-            Some(_) => xdg_runtime_dir.is_some(),
+            Some(w) => xdg_runtime_dir
+                .as_deref()
+                .and_then(|xdg| safe_runtime_path(Utf8Path::new(xdg), w))
+                .is_some(),
             None => false,
         };
         if !wayland_ok {
@@ -619,6 +791,7 @@ pub fn wrap_with_bwrap(
         "--unshare-cgroup-try".into(),
         "--cap-drop".into(),
         "ALL".into(),
+        "--clearenv".into(),
         "--proc".into(),
         "/proc".into(),
         "--dev".into(),
@@ -632,16 +805,38 @@ pub fn wrap_with_bwrap(
         "--tmpfs".into(),
         "/var/tmp".into(),
     ];
-    for var in [
-        "DBUS_SESSION_BUS_ADDRESS",
-        "DBUS_SYSTEM_BUS_ADDRESS",
-        "SSH_AUTH_SOCK",
-        "GPG_AGENT_INFO",
-        "SESSION_MANAGER",
-        "SYSTEMD_EXEC_PID",
-    ] {
-        push_flag(&mut args, "--unsetenv", var);
-        spec.env.remove(var);
+
+    // Strip blocked IPC/agent vars and untrusted socket-path overrides from spec.env.
+    spec.env.retain(|k, _| {
+        !is_blocked_sandbox_env(k, sandbox.block_x11, ctx.allow_audio)
+            && !is_trusted_host_socket_env(k)
+    });
+
+    // Forward only allowlisted host environment variables after --clearenv so arbitrary
+    // daemon secrets (API tokens, cloud credentials, etc.) are never inherited.
+    for (k, v) in ctx.host_env {
+        if is_allowed_host_env(k, sandbox.block_x11, ctx.allow_audio, sandbox.isolate_home)
+            && spec.env.get(k) != Some(&None)
+        {
+            push_bind(&mut args, "--setenv", k.as_str(), v.as_str());
+        }
+    }
+    // Apply explicit runner/game environment variables from spec.env.
+    for (k, v) in &spec.env {
+        if let Some(val) = v
+            && !(sandbox.isolate_home
+                && matches!(
+                    k.as_str(),
+                    "HOME"
+                        | "XDG_CONFIG_HOME"
+                        | "XDG_DATA_HOME"
+                        | "XDG_CACHE_HOME"
+                        | "XDG_STATE_HOME"
+                ))
+            && !(norm_umu_folders.is_some() && k == "UMU_FOLDERS_PATH")
+        {
+            push_bind(&mut args, "--setenv", k.as_str(), val.as_str());
+        }
     }
 
     if sandbox.isolate_network {
@@ -716,7 +911,9 @@ pub fn wrap_with_bwrap(
         push_bind(&mut args, "--dev-bind-try", "/dev/ntsync", "/dev/ntsync");
     }
 
-    push_bind(&mut args, "--dev-bind-try", "/dev/snd", "/dev/snd");
+    if ctx.allow_audio {
+        push_bind(&mut args, "--dev-bind-try", "/dev/snd", "/dev/snd");
+    }
 
     // Expose only verified gamepad/joystick nodes (never keyboards, mice, or FIDO/U2F security keys).
     if sandbox.allow_controllers {
@@ -773,11 +970,13 @@ pub fn wrap_with_bwrap(
         );
         if !spec.env.contains_key("HOME") {
             spec.set_env("HOME", norm_host_home.as_str());
+            push_bind(&mut args, "--setenv", "HOME", norm_host_home.as_str());
         }
         norm_host_home.clone()
     };
 
-    // Recreate a private $XDG_RUNTIME_DIR so host daemon and shim sockets stay hidden.
+    // Recreate a private $XDG_RUNTIME_DIR so host daemon and shim sockets stay hidden,
+    // mounting only verified Unix sockets resolved from trusted host_env.
     if let Some(xdg) = xdg_runtime_dir.as_deref() {
         let xdg_path = Utf8Path::new(xdg);
         let norm_xdg = normalize_path(xdg_path);
@@ -789,55 +988,75 @@ pub fn wrap_with_bwrap(
             push_bind(&mut args, "--chmod", "0700", xdg);
         }
 
-        let wayland_name =
-            env_lookup(&spec.env, ctx.host_env, "WAYLAND_DISPLAY").unwrap_or("wayland-0");
-        let wayland_sock = if Utf8Path::new(wayland_name).is_absolute() {
-            Utf8PathBuf::from(wayland_name)
-        } else {
-            xdg_path.join(wayland_name)
-        };
-        let wayland_lock = format!("{wayland_sock}.lock");
-        push_bind(
-            &mut args,
-            "--bind-try",
-            wayland_sock.as_str(),
-            wayland_sock.as_str(),
-        );
-        push_bind(&mut args, "--bind-try", &wayland_lock, &wayland_lock);
+        let wayland_name = host_env_lookup(ctx.host_env, "WAYLAND_DISPLAY").unwrap_or("wayland-0");
+        if let Some(wayland_sock) = safe_runtime_path(xdg_path, wayland_name)
+            && is_unix_socket(&wayland_sock)
+        {
+            push_bind(
+                &mut args,
+                "--bind-try",
+                wayland_sock.as_str(),
+                wayland_sock.as_str(),
+            );
+            if let Some(raw_wl) = host_env_lookup(ctx.host_env, "WAYLAND_DISPLAY") {
+                push_bind(&mut args, "--setenv", "WAYLAND_DISPLAY", raw_wl);
+            }
+            let wayland_lock = Utf8PathBuf::from(format!("{wayland_sock}.lock"));
+            if is_regular_file(&wayland_lock) {
+                push_bind(
+                    &mut args,
+                    "--bind-try",
+                    wayland_lock.as_str(),
+                    wayland_lock.as_str(),
+                );
+            }
+        }
 
-        let pw_name =
-            env_lookup(&spec.env, ctx.host_env, "PIPEWIRE_REMOTE").unwrap_or("pipewire-0");
-        let pw_sock = if Utf8Path::new(pw_name).is_absolute() {
-            Utf8PathBuf::from(pw_name)
-        } else {
-            xdg_path.join(pw_name)
-        };
-        push_bind(&mut args, "--bind-try", pw_sock.as_str(), pw_sock.as_str());
+        if ctx.allow_audio {
+            let pw_name = host_env_lookup(ctx.host_env, "PIPEWIRE_REMOTE").unwrap_or("pipewire-0");
+            if let Some(pw_sock) = safe_runtime_path(xdg_path, pw_name)
+                && is_unix_socket(&pw_sock)
+            {
+                push_bind(&mut args, "--bind-try", pw_sock.as_str(), pw_sock.as_str());
+                if let Some(raw_pw) = host_env_lookup(ctx.host_env, "PIPEWIRE_REMOTE") {
+                    push_bind(&mut args, "--setenv", "PIPEWIRE_REMOTE", raw_pw);
+                }
+            }
 
-        let pulse_sock = match env_lookup(&spec.env, ctx.host_env, "PULSE_SERVER") {
-            Some(val) if let Some(path) = val.strip_prefix("unix:") => Utf8PathBuf::from(path),
-            Some(val) if val.starts_with('/') => Utf8PathBuf::from(val),
-            _ => xdg_path.join("pulse/native"),
-        };
-        push_bind(
-            &mut args,
-            "--bind-try",
-            pulse_sock.as_str(),
-            pulse_sock.as_str(),
-        );
+            let raw_pulse = host_env_lookup(ctx.host_env, "PULSE_SERVER");
+            let pulse_sock = match raw_pulse {
+                Some(val) if let Some(path) = val.strip_prefix("unix:") => Utf8Path::new(path)
+                    .is_absolute()
+                    .then(|| normalize_path(Utf8Path::new(path))),
+                Some(val) if val.starts_with('/') => Some(normalize_path(Utf8Path::new(val))),
+                _ => Some(normalize_path(&xdg_path.join("pulse/native"))),
+            };
+            if let Some(pulse_sock) = pulse_sock
+                && is_unix_socket(&pulse_sock)
+            {
+                push_bind(
+                    &mut args,
+                    "--bind-try",
+                    pulse_sock.as_str(),
+                    pulse_sock.as_str(),
+                );
+                if let Some(val) = raw_pulse {
+                    push_bind(&mut args, "--setenv", "PULSE_SERVER", val);
+                }
+            }
+        }
     }
 
-    // Forward PulseAudio authentication cookie when home is isolated.
-    if sandbox.isolate_home {
+    // Forward PulseAudio authentication cookie when home is isolated and audio is allowed.
+    if sandbox.isolate_home && ctx.allow_audio {
         let default_pulse_cookie = norm_host_home.join(".config/pulse/cookie");
-        let host_pulse_cookie = env_lookup(&spec.env, ctx.host_env, "PULSE_COOKIE")
+        let host_pulse_cookie = host_env_lookup(ctx.host_env, "PULSE_COOKIE")
+            .filter(|p| Utf8Path::new(p).is_absolute())
             .map(|p| normalize_path(Utf8Path::new(p)))
-            .or_else(|| {
-                default_pulse_cookie
-                    .exists()
-                    .then_some(default_pulse_cookie)
-            });
-        if let Some(cookie_src) = host_pulse_cookie {
+            .or_else(|| is_regular_file(&default_pulse_cookie).then_some(default_pulse_cookie));
+        if let Some(cookie_src) = host_pulse_cookie
+            && is_regular_file(&cookie_src)
+        {
             let cookie_dst = match xdg_runtime_dir.as_deref() {
                 Some(xdg) => format!("{}/sable-pulse-cookie", normalize_path(Utf8Path::new(xdg))),
                 None => "/run/sable-pulse-cookie".to_string(),
@@ -851,26 +1070,26 @@ pub fn wrap_with_bwrap(
         push_bind(&mut args, "--ro-bind", conf.as_str(), conf.as_str());
     }
 
-    // Host X11: either block completely (Wayland/gamescope only) or bind only the active
-    // X11 display socket read-only inside a private /tmp/.X11-unix dir.
-    if sandbox.block_x11 {
-        push_flag(&mut args, "--unsetenv", "DISPLAY");
-        push_flag(&mut args, "--unsetenv", "XAUTHORITY");
-        spec.env.remove("DISPLAY");
-        spec.env.remove("XAUTHORITY");
-    } else {
-        let display = env_lookup(&spec.env, ctx.host_env, "DISPLAY").map(str::to_owned);
+    // Host X11: either block completely (Wayland/gamescope only) or bind only the verified
+    // active X11 display socket read-only inside a private /tmp/.X11-unix dir.
+    if !sandbox.block_x11 {
+        let display = host_env_lookup(ctx.host_env, "DISPLAY").map(str::to_owned);
         if let Some(disp) = display.as_deref() {
             if let Some(num) = parse_x11_display_num(disp) {
                 let sock = format!("/tmp/.X11-unix/X{num}");
-                push_flag(&mut args, "--dir", "/tmp/.X11-unix");
-                push_bind(&mut args, "--ro-bind-try", &sock, &sock);
+                if is_unix_socket(Utf8Path::new(&sock)) {
+                    push_flag(&mut args, "--dir", "/tmp/.X11-unix");
+                    push_bind(&mut args, "--ro-bind-try", &sock, &sock);
+                }
             }
             let default_xauth = norm_host_home.join(".Xauthority");
-            let host_xauth = env_lookup(&spec.env, ctx.host_env, "XAUTHORITY")
+            let host_xauth = host_env_lookup(ctx.host_env, "XAUTHORITY")
+                .filter(|p| Utf8Path::new(p).is_absolute())
                 .map(|p| normalize_path(Utf8Path::new(p)))
-                .or_else(|| default_xauth.exists().then_some(default_xauth));
-            if let Some(xauth_src) = host_xauth {
+                .or_else(|| is_regular_file(&default_xauth).then_some(default_xauth));
+            if let Some(xauth_src) = host_xauth
+                && is_regular_file(&xauth_src)
+            {
                 let xauth_dst = match xdg_runtime_dir.as_deref() {
                     Some(xdg) => format!("{}/sable-xauth", normalize_path(Utf8Path::new(xdg))),
                     None => "/run/sable-xauth".to_string(),
@@ -888,7 +1107,11 @@ pub fn wrap_with_bwrap(
         .filter(|d| !is_system_mounted(d) && !is_virtual_or_tmp_root(d));
     let working_covers_home = norm_host_home.starts_with(&norm_working_dir)
         && (sandbox.isolate_home || norm_working_dir != norm_host_home);
+    let working_is_broad = sandbox.isolate_home
+        && install_dir_bindable.is_none()
+        && is_broad_user_dir(&norm_working_dir, &norm_host_home);
     let working_excluded = working_covers_home
+        || working_is_broad
         || is_system_mounted(&norm_working_dir)
         || is_virtual_or_tmp_root(&norm_working_dir);
     let working_covered = install_dir_bindable.is_some_and(|d| norm_working_dir.starts_with(d))
@@ -912,7 +1135,12 @@ pub fn wrap_with_bwrap(
     if let Some(exe_dir) = norm_exe.parent().filter(|p| !p.as_str().is_empty()) {
         let exe_dir_covers_home = norm_host_home.starts_with(exe_dir)
             && (sandbox.isolate_home || exe_dir != norm_host_home);
-        if !is_system_mounted(exe_dir) && (exe_dir_covers_home || is_virtual_or_tmp_root(exe_dir)) {
+        let exe_dir_is_broad = sandbox.isolate_home
+            && install_dir_bindable.is_none()
+            && is_broad_user_dir(exe_dir, &norm_host_home);
+        if !is_system_mounted(exe_dir)
+            && (exe_dir_covers_home || exe_dir_is_broad || is_virtual_or_tmp_root(exe_dir))
+        {
             if norm_exe.is_file() && norm_exe != norm_host_home {
                 single_file_bound = Some(norm_exe.clone());
             }
@@ -956,6 +1184,12 @@ pub fn wrap_with_bwrap(
         let flag = if *rw { "--bind" } else { "--ro-bind" };
         push_bind(&mut args, flag, path.as_str(), path.as_str());
     }
+    // When running a file directly inside a broad folder (e.g. ~/Downloads/setup.exe),
+    // mount an empty tmpfs at that directory so only the explicitly approved installer
+    // file(s) appear inside it while sibling personal files stay hidden.
+    if working_is_broad && !working_covers_home && !is_virtual_or_tmp_root(&norm_working_dir) {
+        push_flag(&mut args, "--tmpfs", norm_working_dir.as_str());
+    }
     if let Some(file) = &single_file_bound {
         push_bind(&mut args, "--ro-bind", file.as_str(), file.as_str());
     }
@@ -978,13 +1212,35 @@ pub fn wrap_with_bwrap(
     {
         push_bind(&mut args, "--ro-bind", rt.as_str(), rt.as_str());
     }
+    // Never mount the shared host UMU runtime directory writable: give each sandboxed game
+    // or installer its own writable per-sandbox UMU overlay with shared runtime entries RO.
     if let Some(umu_dir) = norm_umu_folders.as_deref()
         && !is_system_mounted(umu_dir)
         && !is_virtual_or_tmp_root(umu_dir)
         && !(sandbox.isolate_home && norm_host_home.starts_with(umu_dir))
     {
         std::fs::create_dir_all(umu_dir)?;
-        push_bind(&mut args, "--bind", umu_dir.as_str(), umu_dir.as_str());
+        if sandbox.isolate_home {
+            let per_game_umu = effective_home.join(".local/share/sable-umu");
+            std::fs::create_dir_all(&per_game_umu)?;
+            push_bind(&mut args, "--bind", per_game_umu.as_str(), umu_dir.as_str());
+            if let Ok(entries) = std::fs::read_dir(umu_dir.as_std_path()) {
+                let mut children: Vec<Utf8PathBuf> = entries
+                    .flatten()
+                    .filter_map(|e| Utf8PathBuf::from_path_buf(e.path()).ok())
+                    .filter(|p| {
+                        !p.file_name()
+                            .is_some_and(|n| n.ends_with(".lock") || n.starts_with('.'))
+                    })
+                    .collect();
+                children.sort();
+                for child in children {
+                    push_bind(&mut args, "--ro-bind", child.as_str(), child.as_str());
+                }
+            }
+        } else {
+            push_bind(&mut args, "--ro-bind", umu_dir.as_str(), umu_dir.as_str());
+        }
         spec.set_env("UMU_FOLDERS_PATH", umu_dir.as_str());
         push_bind(&mut args, "--setenv", "UMU_FOLDERS_PATH", umu_dir.as_str());
         if sandbox.isolate_network {

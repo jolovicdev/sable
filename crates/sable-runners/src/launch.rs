@@ -445,6 +445,7 @@ pub fn prepare_tool(
             save_paths,
             mangohud_conf: None,
             ntsync: config.ntsync.value.unwrap_or(false),
+            allow_audio: true,
             reaper: ctx.reaper,
         };
         spec = sandbox::wrap_with_bwrap(bwrap, spec, sandbox_spec, &mount_ctx)?;
@@ -598,6 +599,7 @@ pub fn prepare(
             save_paths,
             mangohud_conf: mangohud_file.as_ref().map(|(p, _)| p.as_path()),
             ntsync: config.ntsync.value.unwrap_or(false),
+            allow_audio: true,
             reaper: ctx.reaper,
         };
         spec = sandbox::wrap_with_bwrap(bwrap, spec, sandbox_spec, &mount_ctx)?;

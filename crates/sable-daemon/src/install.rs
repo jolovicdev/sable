@@ -357,7 +357,7 @@ impl DaemonHost {
                 .bwrap
                 .as_deref()
                 .ok_or_else(|| missing_runtime("bwrap (bubblewrap)"))?;
-            let install_sb = SandboxSpec {
+            let mut install_sb = SandboxSpec {
                 enabled: true,
                 isolate_home: sb.isolate_home,
                 // Winetricks fetches runtime components over HTTP; keep network isolated for
@@ -390,11 +390,52 @@ impl DaemonHost {
             }
             let host_env: BTreeMap<String, String> = std::env::vars().collect();
             let norm_host_home = sandbox::normalize_path(&self.daemon.paths.home);
-            let setup_dir = setup_exe
+            let raw_setup_dir = setup_exe
                 .as_deref()
                 .and_then(Utf8Path::parent)
-                .filter(|p| !p.as_str().is_empty())
-                .filter(|p| !(install_sb.isolate_home && norm_host_home.starts_with(p)));
+                .filter(|p| !p.as_str().is_empty());
+            // If setup.exe sits directly inside a broad personal directory (e.g. ~/Downloads
+            // or ~/Desktop), never expose the whole folder; mount only setup.exe plus regular
+            // installer payload sidecars (*.bin, *.cab, *.arc, etc.) inside an empty tmpfs.
+            let setup_dir = match raw_setup_dir {
+                Some(dir)
+                    if install_sb.isolate_home
+                        && sandbox::is_broad_user_dir(dir, &norm_host_home) =>
+                {
+                    if let Ok(entries) = std::fs::read_dir(dir.as_std_path()) {
+                        let mut payloads: Vec<Utf8PathBuf> = entries
+                            .flatten()
+                            .filter_map(|e| {
+                                let meta = e.metadata().ok()?;
+                                // Skip directories and symlinks so a symlink in ~/Downloads
+                                // cannot point at unrelated host files.
+                                let sym = std::fs::symlink_metadata(e.path()).ok()?;
+                                if sym.file_type().is_symlink() || !meta.is_file() {
+                                    return None;
+                                }
+                                let p = Utf8PathBuf::from_path_buf(e.path()).ok()?;
+                                let ext = p.extension()?.to_ascii_lowercase();
+                                let is_payload = matches!(
+                                    ext.as_str(),
+                                    "bin" | "cab" | "msi" | "mst" | "msp" | "arc" | "doi" | "pak"
+                                );
+                                is_payload.then_some(p)
+                            })
+                            .collect();
+                        payloads.sort();
+                        for payload in payloads {
+                            if setup_exe.as_deref() != Some(payload.as_path())
+                                && !install_sb.extra_ro_binds.contains(&payload)
+                            {
+                                install_sb.extra_ro_binds.push(payload);
+                            }
+                        }
+                    }
+                    None
+                }
+                Some(dir) if install_sb.isolate_home && norm_host_home.starts_with(dir) => None,
+                other => other,
+            };
             let fallback_exe = Utf8PathBuf::from(&spec.program);
             let exe_path = setup_exe.as_deref().unwrap_or(fallback_exe.as_path());
             let mount_ctx = SandboxMountContext {
@@ -412,6 +453,7 @@ impl DaemonHost {
                 save_paths: &[],
                 mangohud_conf: None,
                 ntsync: cfg.ntsync.value.unwrap_or(false),
+                allow_audio: false,
                 reaper: None,
             };
             let wrapped = sandbox::wrap_with_bwrap(bwrap, spec, &install_sb, &mount_ctx)?;
