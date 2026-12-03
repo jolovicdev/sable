@@ -172,13 +172,21 @@ fn lockout_confirm_view(app: &App) -> Element<'_, WizardMsg> {
                 "Empty network namespace blocks TCP, UDP, DNS, and LAN connections",
             ),
             lockout_item(
-                w.lockout_enabled,
+                w.lockout_enabled && (is_setup || w.lockout_read_only_game_dir),
                 if is_setup {
                     "Read-only setup source folder"
-                } else {
+                } else if w.lockout_read_only_game_dir {
                     "Read-only game folder"
+                } else {
+                    "Writable game folder (portable saves allowed)"
                 },
-                "Writes are confined to this game's dedicated Wine prefix",
+                if is_setup {
+                    "Setup source files stay read-only; writes stay in the staging Wine prefix"
+                } else if w.lockout_read_only_game_dir {
+                    "Game folder is mounted read-only; saves must go to the Wine prefix or save paths"
+                } else {
+                    "Game folder stays writable for portable saves; personal files remain hidden"
+                },
             ),
             lockout_item(
                 w.lockout_enabled && w.lockout_block_x11,
@@ -231,7 +239,7 @@ fn lockout_confirm_view(app: &App) -> Element<'_, WizardMsg> {
     if w.lockout_enabled {
         let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         let x11_hint = if has_wayland {
-            "Uses native Wayland or nested gamescope so the app never touches host X11"
+            "Uses native Wayland or gamescope; X11-only games and Wine < 10 need gamescope or this off"
         } else {
             "Wayland session not detected; disable this on pure X11 desktops"
         };
@@ -248,6 +256,25 @@ fn lockout_confirm_view(app: &App) -> Element<'_, WizardMsg> {
             .spacing(12)
             .align_y(Center),
         );
+        if !is_setup {
+            controls = controls.push(hairline()).push(
+                row![
+                    column![
+                        t("Read-only game folder").font(UI_MEDIUM).color(TEXT),
+                        meta("Keep off for portable games that write saves or configs next to the .exe"),
+                    ]
+                    .spacing(2)
+                    .width(Fill),
+                    toggle(
+                        w.lockout_read_only_game_dir,
+                        SANDBOX,
+                        LockoutReadOnlyGameDir,
+                    ),
+                ]
+                .spacing(12)
+                .align_y(Center),
+            );
+        }
     }
 
     let controls_box = container(controls).padding(12).width(Fill).style(panel(

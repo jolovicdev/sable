@@ -205,6 +205,71 @@ pub async fn ensure_umu(
     Ok(path)
 }
 
+/// Returns true if `umu_dir` already holds a provisioned Steam Linux Runtime
+/// (e.g. `steamrt3` / `sniper` or any subdir containing `_v2-entry-point` / `pressure-vessel`).
+pub fn has_umu_runtime(umu_dir: &Utf8Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(umu_dir.as_std_path()) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if !path.is_dir() {
+            return false;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("steamrt")
+            || name.starts_with("sniper")
+            || path.join("_v2-entry-point").exists()
+            || path.join("pressure-vessel").is_dir()
+    })
+}
+
+/// Provisions the Steam Linux Runtime (`steamrt3`) in `data/umu` on the host before
+/// launching a sandboxed Proton process so offline Lockout runs have a read-only runtime
+/// available and online sandboxed runs do not re-download hundreds of megabytes into tmpfs.
+pub async fn ensure_umu_runtime(
+    daemon: &Daemon,
+    umu_bin: &Utf8Path,
+    proton_path: &Utf8Path,
+) -> Result<(), SableError> {
+    let umu_dir = daemon.paths.data.join("umu");
+    std::fs::create_dir_all(&umu_dir)?;
+    if has_umu_runtime(&umu_dir) {
+        return Ok(());
+    }
+    let _guard = daemon.runners.umu_install.lock().await;
+    if has_umu_runtime(&umu_dir) {
+        return Ok(());
+    }
+    tracing::info!(%umu_dir, "provisioning Steam Linux Runtime via umu-run on host before sandboxed Proton launch");
+    let status = tokio::time::timeout(
+        Duration::from_secs(300),
+        tokio::process::Command::new(umu_bin.as_str())
+            .arg("")
+            .env("UMU_FOLDERS_PATH", umu_dir.as_str())
+            .env("PROTONPATH", proton_path.as_str())
+            .env("GAMEID", "0")
+            .env("UMU_RUNTIME_UPDATE", "1")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| SableError::Io {
+        message: format!("timed out provisioning Proton runtime in {umu_dir}"),
+    })??;
+    if has_umu_runtime(&umu_dir) {
+        return Ok(());
+    }
+    Err(SableError::RuntimeMissing {
+        runtime: format!(
+            "Steam Linux Runtime in {umu_dir} (umu-run bootstrap exited with {status}; \
+             an internet connection is required once to download the Proton runtime before running offline Lockout)"
+        ),
+    })
+}
+
 pub async fn prepare(
     daemon: &Daemon,
     session: SessionId,
@@ -238,6 +303,13 @@ pub async fn prepare(
     let ctx = data.as_ctx(daemon);
 
     let plan = sable_runners::plan_prefix(game, &config, &ctx)?;
+    if game.runner_kind == RunnerKind::ProtonUmu
+        && config.sandbox.value.as_ref().is_some_and(|s| s.enabled)
+        && ctx.tools.bwrap_nested.unwrap_or(true)
+        && let (Some(umu_bin), Some(p)) = (ctx.umu_run, &plan)
+    {
+        ensure_umu_runtime(daemon, umu_bin, &p.runtime.path).await?;
+    }
     let claim = plan
         .as_ref()
         .map(|p| host.locks.acquire(&p.prefix, &p.runtime.id))

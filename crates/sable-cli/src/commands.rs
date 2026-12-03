@@ -306,7 +306,16 @@ pub async fn cmd_config(client: &Client, action: ConfigAction) -> CliResult {
             scope,
             off,
             allow_x11,
+            block_x11,
         } => {
+            let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            let effective_block_x11 = if block_x11 {
+                true
+            } else if allow_x11 {
+                false
+            } else {
+                has_wayland
+            };
             edit_config(client, &scope, |mut cur| {
                 if off {
                     let mut sb = cur.sandbox.unwrap_or_default();
@@ -315,9 +324,7 @@ pub async fn cmd_config(client: &Client, action: ConfigAction) -> CliResult {
                 } else {
                     let mut sb = cur.sandbox.unwrap_or_default();
                     let mut patch = sable_core::config::SandboxPatch::lockout();
-                    if allow_x11 {
-                        patch.block_x11 = Some(false);
-                    }
+                    patch.block_x11 = Some(effective_block_x11);
                     sb.apply_patch(&patch);
                     cur.sandbox = Some(sb);
                 }
@@ -326,10 +333,14 @@ pub async fn cmd_config(client: &Client, action: ConfigAction) -> CliResult {
             .await?;
             if off {
                 println!("Lockout disabled for {scope}");
+            } else if effective_block_x11 {
+                println!("Lockout enabled for {scope}");
             } else if allow_x11 {
                 println!("Lockout enabled for {scope} (host X11 allowed)");
             } else {
-                println!("Lockout enabled for {scope}");
+                println!(
+                    "Lockout enabled for {scope} (host X11 allowed — no Wayland session detected)"
+                );
             }
         }
     }

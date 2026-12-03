@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 use crate::paths::env_or;
 use crate::state::{
     Daemon, ProgressEmitter, ensure_parent, lock, missing_runtime, task_id, task_id_for,
+    unsupported,
 };
 
 struct Task {
@@ -143,6 +144,7 @@ struct DaemonHost {
     progress: ProgressEmitter,
     sandbox: Option<SandboxSpec>,
     sandbox_home: Utf8PathBuf,
+    display_env: BTreeMap<String, String>,
 }
 
 impl DaemonHost {
@@ -295,7 +297,7 @@ impl DaemonHost {
         };
         let is_winetricks = matches!(inv.action, WineAction::Winetricks { .. });
         let wineserver = selected.wineserver_binary();
-        let base = if let Some(umu) = umu {
+        let base = if let Some(umu) = &umu {
             env.insert("PROTONPATH".into(), selected.path.to_string());
             env.insert("GAMEID".into(), "umu-default".into());
             env.insert(
@@ -339,6 +341,9 @@ impl DaemonHost {
             }
         };
 
+        // Explicit per-install `request.sandbox` (from the Lockout wizard or `--lockout`)
+        // overrides the global setting using `sb.enabled`; when absent, fall back to the
+        // global/runner sandbox only if `sandbox_installers` is enabled.
         let effective_sandbox = match &self.sandbox {
             Some(sb) => sb.enabled.then(|| sb.clone()),
             None => cfg
@@ -349,7 +354,25 @@ impl DaemonHost {
                 .cloned(),
         };
 
+        let ran_sandboxed = effective_sandbox.is_some();
         let run_result = if let Some(sb) = effective_sandbox {
+            if shared {
+                return Err(unsupported(
+                    "cannot run a sandboxed installer in a Wine prefix that is currently in use \
+                     by a running game (would start a second wineserver); close the running game first",
+                ));
+            }
+            if is_proton && self.daemon.runners.tools.bwrap_nested == Some(false) {
+                return Err(unsupported(
+                    "Proton (umu-run) sandboxing requires nested Bubblewrap user namespaces, \
+                     which are blocked on this host (for example by Ubuntu's AppArmor \
+                     bwrap-userns-restrict profile). Use standalone Wine for Lockout or \
+                     allow nested user namespaces.",
+                ));
+            }
+            if let Some(umu_bin) = &umu {
+                crate::runners::ensure_umu_runtime(&self.daemon, umu_bin, &selected.path).await?;
+            }
             let bwrap = self
                 .daemon
                 .runners
@@ -373,12 +396,15 @@ impl DaemonHost {
                 sandbox_installers: true,
                 extra_ro_binds: sb.extra_ro_binds,
                 extra_rw_binds: sb.extra_rw_binds,
+                pass_env: sb.pass_env,
             };
             if install_sb.block_x11 {
                 if is_proton {
                     env.entry("PROTON_ENABLE_WAYLAND".into())
                         .or_insert_with(|| "1".into());
-                } else if !shared {
+                } else {
+                    // Persists the Wine Wayland driver in `user.reg` for this install; subsequent
+                    // non-Wayland launches reset it in `crate::runners::prepare`.
                     sable_wine::engine::set_graphics_driver(&inv.prefix, true)?;
                 }
             }
@@ -388,15 +414,34 @@ impl DaemonHost {
             for (k, v) in env {
                 spec.set_env(k, v);
             }
-            let host_env: BTreeMap<String, String> = std::env::vars().collect();
+            let mut host_env: BTreeMap<String, String> = std::env::vars().collect();
+            // Fill in missing display session vars from the client request when sabled was
+            // started by systemd before graphical session variables were imported.
+            for key in [
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "DISPLAY",
+                "XAUTHORITY",
+            ] {
+                if !host_env.get(key).is_some_and(|v| !v.is_empty())
+                    && let Some(val) = self.display_env.get(key).filter(|v| !v.is_empty())
+                {
+                    host_env.insert(key.into(), val.clone());
+                }
+            }
             let norm_host_home = sandbox::normalize_path(&self.daemon.paths.home);
             let raw_setup_dir = setup_exe
                 .as_deref()
                 .and_then(Utf8Path::parent)
                 .filter(|p| !p.as_str().is_empty());
+            let setup_stem = setup_exe
+                .as_deref()
+                .and_then(Utf8Path::file_stem)
+                .map(str::to_ascii_lowercase);
             // If setup.exe sits directly inside a broad personal directory (e.g. ~/Downloads
             // or ~/Desktop), never expose the whole folder; mount only setup.exe plus regular
-            // installer payload sidecars (*.bin, *.cab, *.arc, etc.) inside an empty tmpfs.
+            // installer payload sidecars (archives, numbered volumes, or basename-matching parts)
+            // inside an empty tmpfs.
             let setup_dir = match raw_setup_dir {
                 Some(dir)
                     if install_sb.isolate_home
@@ -414,12 +459,7 @@ impl DaemonHost {
                                     return None;
                                 }
                                 let p = Utf8PathBuf::from_path_buf(e.path()).ok()?;
-                                let ext = p.extension()?.to_ascii_lowercase();
-                                let is_payload = matches!(
-                                    ext.as_str(),
-                                    "bin" | "cab" | "msi" | "mst" | "msp" | "arc" | "doi" | "pak"
-                                );
-                                is_payload.then_some(p)
+                                is_installer_sidecar(&p, setup_stem.as_deref()).then_some(p)
                             })
                             .collect();
                         payloads.sort();
@@ -435,6 +475,11 @@ impl DaemonHost {
                 }
                 Some(dir) if install_sb.isolate_home && norm_host_home.starts_with(dir) => None,
                 other => other,
+            };
+            let reaper = if self.daemon.shim_bin.is_absolute() && self.daemon.shim_bin.is_file() {
+                Some(self.daemon.shim_bin.clone())
+            } else {
+                sable_wine::which(self.daemon.shim_bin.as_str()).filter(|p| p.is_file())
             };
             let fallback_exe = Utf8PathBuf::from(&spec.program);
             let exe_path = setup_exe.as_deref().unwrap_or(fallback_exe.as_path());
@@ -454,7 +499,7 @@ impl DaemonHost {
                 mangohud_conf: None,
                 ntsync: cfg.ntsync.value.unwrap_or(false),
                 allow_audio: false,
-                reaper: None,
+                reaper: reaper.as_deref(),
             };
             let wrapped = sandbox::wrap_with_bwrap(bwrap, spec, &install_sb, &mount_ctx)?;
             self.run_spec(&wrapped.program, &wrapped.args, &wrapped.env, &cwd)
@@ -462,6 +507,13 @@ impl DaemonHost {
         } else {
             self.run(&program, args, env, &cwd).await
         };
+
+        if ran_sandboxed {
+            // Inside the sandbox, `sable-shim --reap` waits for all child installer processes
+            // and the in-sandbox `wineserver` to drain and flush registry writes before exit,
+            // and `bwrap --die-with-parent` tears down the PID namespace on failure.
+            return run_result;
+        }
 
         let server_env = BTreeMap::from([("WINEPREFIX".into(), inv.prefix.to_string())]);
         if let Err(err) = run_result {
@@ -495,6 +547,45 @@ impl DaemonHost {
         }
         Ok(())
     }
+}
+
+fn is_installer_sidecar(path: &Utf8Path, setup_stem: Option<&str>) -> bool {
+    let Some(ext) = path.extension().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if matches!(
+        ext.as_str(),
+        "bin" | "cab" | "msi" | "mst" | "msp" | "arc" | "doi" | "pak" | "7z" | "hdr" | "dat"
+    ) {
+        return true;
+    }
+    // Numbered split-archive volumes (.001..999, .w01..99, .r00..99).
+    let bytes = ext.as_bytes();
+    if bytes.len() == 3
+        && (bytes.iter().all(u8::is_ascii_digit)
+            || (matches!(bytes[0], b'w' | b'r' | b'z')
+                && bytes[1].is_ascii_digit()
+                && bytes[2].is_ascii_digit()))
+    {
+        return true;
+    }
+    // Files sharing the setup executable's basename prefix (e.g. `setup-1a.bin`, `setup_part2.exe`),
+    // excluding unrelated document/secret file types.
+    if let (Some(stem), Some(file_stem)) = (
+        setup_stem.filter(|s| s.len() >= 3),
+        path.file_stem().map(str::to_ascii_lowercase),
+    ) && (file_stem == stem
+        || file_stem
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with(['-', '_', '.'])))
+        && !matches!(
+            ext.as_str(),
+            "pdf" | "txt" | "doc" | "docx" | "csv" | "json" | "key" | "pem" | "kdbx" | "env"
+        )
+    {
+        return true;
+    }
+    false
 }
 
 impl InstallHost for DaemonHost {
@@ -726,6 +817,7 @@ async fn run_install_task(
         label: plan.name.clone(),
         sandbox: request.sandbox.clone(),
         sandbox_home: install_sandbox_home.clone(),
+        display_env: request.display_env.clone(),
     };
     let result = async {
         let cache = DownloadCache::new(&daemon.paths.downloads())?;

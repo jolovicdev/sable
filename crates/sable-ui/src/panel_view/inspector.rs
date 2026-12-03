@@ -417,20 +417,21 @@ fn tab_sandbox<'a>(app: &'a App, r: &ResolvedConfig, accent: Color) -> Element<'
 
     let resolved_sb = r.sandbox.value.clone().unwrap_or_default();
     let lockout_action: Element<'_, InspectorMsg> = if resolved_sb.is_lockout() {
-        container(icon_label(
-            icons::shield(12.0, SANDBOX),
-            "Lockout active",
-            SANDBOX,
-        ))
-        .padding([5, 10])
-        .style(panel(
-            Some(Color { a: 0.14, ..SANDBOX }),
-            (Color { a: 0.45, ..SANDBOX }, 1.0, 999.0),
-            None,
-        ))
-        .into()
+        let label = if resolved_sb.block_x11 {
+            "Lockout active"
+        } else {
+            "Lockout active (X11 allowed)"
+        };
+        container(icon_label(icons::shield(12.0, SANDBOX), label, SANDBOX))
+            .padding([5, 10])
+            .style(panel(
+                Some(Color { a: 0.14, ..SANDBOX }),
+                (Color { a: 0.45, ..SANDBOX }, 1.0, 999.0),
+                None,
+            ))
+            .into()
     } else {
-        let block_x11 = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let block_x11 = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         button(icon_label(
             icons::shield(13.0, on_accent(SANDBOX)),
             "Enable Lockout",

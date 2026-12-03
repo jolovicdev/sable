@@ -1582,6 +1582,10 @@ fn wizard_shows_uac_lockout_prompt_for_windows_exe_and_allows_manual_opt_out() {
         "setup.exe must trigger Lockout prompt"
     );
     assert!(app.wizard.lockout_enabled, "Lockout must default to ON");
+    assert!(
+        app.wizard.lockout_read_only_game_dir,
+        "Setup installer should default read_only_game_dir ON"
+    );
 
     // Manual opt-out flips lockout_enabled OFF; Back returns to the form.
     let _ = update(&mut app, Message::Wizard(WizardMsg::LockoutToggle(false)));
@@ -1589,7 +1593,8 @@ fn wizard_shows_uac_lockout_prompt_for_windows_exe_and_allows_manual_opt_out() {
     let _ = update(&mut app, Message::Wizard(WizardMsg::LockoutBack));
     assert!(!app.wizard.lockout_prompt);
 
-    // 2. AddLocal with a Windows .exe also triggers the UAC-style Lockout prompt defaulting ON.
+    // 2. AddLocal with a Windows .exe triggers the UAC-style Lockout prompt defaulting ON,
+    // with read_only_game_dir OFF so portable games can save next to their .exe.
     let _ = update(
         &mut app,
         Message::Wizard(WizardMsg::Choose(WizardKind::AddLocal)),
@@ -1608,6 +1613,10 @@ fn wizard_shows_uac_lockout_prompt_for_windows_exe_and_allows_manual_opt_out() {
     let _ = update(&mut app, Message::Wizard(WizardMsg::Submit));
     assert!(app.wizard.lockout_prompt);
     assert!(app.wizard.lockout_enabled);
+    assert!(
+        !app.wizard.lockout_read_only_game_dir,
+        "AddLocal portable .exe must default read_only_game_dir OFF"
+    );
 
     // 3. Native Linux executable skips the Windows Lockout prompt.
     let _ = update(

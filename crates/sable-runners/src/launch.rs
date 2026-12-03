@@ -240,12 +240,23 @@ pub fn resolve_effective_home(
     config: &ResolvedConfig,
     data_dir: &Utf8Path,
 ) -> Result<(SandboxMode, Option<Utf8PathBuf>), SableError> {
+    resolve_effective_home_with_nested(game, program, config, data_dir, true)
+}
+
+pub fn resolve_effective_home_with_nested(
+    game: &Game,
+    program: &str,
+    config: &ResolvedConfig,
+    data_dir: &Utf8Path,
+    nested_bwrap_ok: bool,
+) -> Result<(SandboxMode, Option<Utf8PathBuf>), SableError> {
     let mode = match &config.sandbox.value {
-        Some(sandbox_spec) => sandbox::check_compatibility(
+        Some(sandbox_spec) => sandbox::check_compatibility_with_nested(
             &game.runner_kind,
             program,
             sandbox_spec,
             config.sandbox.source,
+            nested_bwrap_ok,
         )?,
         None => SandboxMode::Disabled,
     };
@@ -364,8 +375,13 @@ pub fn prepare_tool(
         });
     }
     tool.validate()?;
-    let (sandbox_mode, effective_sandbox_home) =
-        resolve_effective_home(game, "", &config, ctx.data_dir)?;
+    let (sandbox_mode, effective_sandbox_home) = resolve_effective_home_with_nested(
+        game,
+        "",
+        &config,
+        ctx.data_dir,
+        ctx.tools.bwrap_nested.unwrap_or(true),
+    )?;
     let (exe, args, working_dir) = match tool {
         WineTool::Winecfg => ("winecfg".into(), Vec::new(), plan.prefix.clone()),
         WineTool::Regedit => ("regedit".into(), Vec::new(), plan.prefix.clone()),
@@ -527,8 +543,13 @@ pub fn prepare(
         }
     }
 
-    let (sandbox_mode, effective_sandbox_home) =
-        resolve_effective_home(game, &spec.program, &config, ctx.data_dir)?;
+    let (sandbox_mode, effective_sandbox_home) = resolve_effective_home_with_nested(
+        game,
+        &spec.program,
+        &config,
+        ctx.data_dir,
+        ctx.tools.bwrap_nested.unwrap_or(true),
+    )?;
     let umu_folders = (game.runner_kind == RunnerKind::ProtonUmu).then(|| ctx.data_dir.join("umu"));
     if let Some(umu_dir) = &umu_folders
         && (effective_sandbox_home.is_some() || sandbox_mode == SandboxMode::Bwrap)

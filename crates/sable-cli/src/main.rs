@@ -299,6 +299,20 @@ async fn run(cli: Cli) -> CliResult {
                 .into_iter()
                 .map(|(k, v)| (k, absolute(v.into())))
                 .collect();
+            let display_env = [
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "DISPLAY",
+                "XAUTHORITY",
+            ]
+            .into_iter()
+            .filter_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| (k.to_string(), v))
+            })
+            .collect();
             let req = InstallRequest {
                 source,
                 version,
@@ -306,6 +320,7 @@ async fn run(cli: Cli) -> CliResult {
                 inputs,
                 files,
                 sandbox: lockout.then(|| cli_lockout_spec(false)),
+                display_env,
             };
             let task = client.install(req).await?;
             return watch_task(&client, events, task, TaskMode::Install).await;

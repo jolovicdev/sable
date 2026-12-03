@@ -67,6 +67,7 @@ exe = "$GAMEDIR/run"
             inputs: Default::default(),
             files: Default::default(),
             sandbox: None,
+            display_env: Default::default(),
         })
         .await
         .unwrap();

@@ -109,6 +109,7 @@ esac
             inputs: Default::default(),
             files: Default::default(),
             sandbox: None,
+            display_env: Default::default(),
         })
         .await
         .unwrap();
@@ -165,12 +166,26 @@ async fn setup_install_with_lockout_sandboxes_setup_exe_and_persists_game_lockou
     let mut env = Env::new();
     fake_ge_proton(&env.root);
 
-    // Pre-install a mock umu-run binary that verifies Lockout containment while running setup.exe.
+    // Pre-install a mock umu-run binary that:
+    // 1. Provisions steamrt3/ when invoked on the host with "" (GAMEID=0, UMU_RUNTIME_UPDATE=1) (#12).
+    // 2. Verifies Lockout containment inside bwrap when running wineboot / setup.exe.
+    // 3. Spawns a background child writing to user.reg while setup.exe exits immediately (#10),
+    //    proving sable-shim --reap keeps the sandbox alive until child processes finish.
     let umu_dir = env.root.join("data/sable/runtimes/umu/1.4.4/umu");
     std::fs::create_dir_all(&umu_dir).unwrap();
     let umu_bin = umu_dir.join("umu-run");
     let script = br#"#!/bin/sh
 set -eu
+# Host-side UMU runtime provisioning call (ensure_umu_runtime runs `umu-run ""`).
+if [ "${1:-}" = "" ]; then
+    if [ "${UMU_RUNTIME_UPDATE:-}" != "1" ] || [ "${GAMEID:-}" != "0" ]; then
+        echo "BAD PROVISION ENV: UMU_RUNTIME_UPDATE=${UMU_RUNTIME_UPDATE:-} GAMEID=${GAMEID:-}" >&2
+        exit 90
+    fi
+    mkdir -p "$UMU_FOLDERS_PATH/steamrt3/var"
+    printf 'legit-steamrt' > "$UMU_FOLDERS_PATH/steamrt3/entry"
+    exit 0
+fi
 # Host secret in real $HOME must NOT be visible inside Lockout!
 if [ -e "$HOME/host-secret.txt" ]; then
     echo "LEAK: host secret visible inside installer sandbox" >&2
@@ -186,7 +201,7 @@ if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || [ -n "${SSH_AUTH_SOCK:-}" ] || [ -n
     echo "LEAK: host secret env leaked" >&2
     exit 93
 fi
-# Shared UMU runtime entry must be readable but strictly read-only.
+# Shared UMU runtime entry must be readable (populated on host before sandboxing) and read-only.
 if [ "$(cat "$UMU_FOLDERS_PATH/steamrt3/entry")" != "legit-steamrt" ]; then
     echo "MISSING: shared steamrt3 entry not visible" >&2
     exit 95
@@ -195,6 +210,12 @@ if sh -c 'echo trojan > "$1/steamrt3/entry"' _ "$UMU_FOLDERS_PATH" 2>/dev/null; 
     echo "LEAK: shared UMU runtime was writable" >&2
     exit 96
 fi
+# Runtime var/ overlay and PRESSURE_VESSEL_VARIABLE_DIR must be writable scratch tmpfs (#12).
+if [ "${PRESSURE_VESSEL_VARIABLE_DIR:-}" != "/tmp/sable-pv-var" ]; then
+    echo "MISSING: PRESSURE_VESSEL_VARIABLE_DIR not set" >&2
+    exit 89
+fi
+printf 'pv-ok' > "$UMU_FOLDERS_PATH/steamrt3/var/runtime-scratch"
 # Host audio devices must NOT be mounted into untrusted installers.
 if [ -e /dev/snd ]; then
     echo "LEAK: /dev/snd exposed to installer" >&2
@@ -202,9 +223,11 @@ if [ -e /dev/snd ]; then
 fi
 mkdir -p "$WINEPREFIX/drive_c/Games/LockedGame"
 : > "$WINEPREFIX/system.reg"
-: > "$WINEPREFIX/user.reg"
 case "${1:-}" in
-    wineboot) exit 0 ;;
+    wineboot)
+        : > "$WINEPREFIX/user.reg"
+        exit 0
+        ;;
     *)
         setup_dir=$(dirname "$1")
         # Unrelated personal files in ~/Downloads must be completely invisible!
@@ -222,6 +245,11 @@ case "${1:-}" in
             exit 94
         fi
         printf 'MZ\0\0locked' > "$WINEPREFIX/drive_c/Games/LockedGame/LockedGame.exe"
+        # Simulate an Inno/NSIS stub installer that spawns a child and exits immediately (#10).
+        (
+            sleep 0.3
+            printf '[Software\\SableTest]\n"Persisted"="yes"\n' >> "$WINEPREFIX/user.reg"
+        ) &
         exit 0
         ;;
 esac
@@ -229,10 +257,9 @@ esac
     std::fs::write(&umu_bin, script).unwrap();
     std::fs::set_permissions(&umu_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Plant shared UMU runtime asset that must stay read-only across all games.
+    // Intentionally leave data/sable/umu empty so ensure_umu_runtime must provision steamrt3
+    // on the host before entering the offline Lockout installer sandbox (#12).
     let shared_steamrt = env.root.join("data/sable/umu/steamrt3");
-    std::fs::create_dir_all(&shared_steamrt).unwrap();
-    std::fs::write(shared_steamrt.join("entry"), "legit-steamrt").unwrap();
 
     // Plant host secrets in daemon's real HOME and ~/Downloads.
     let home_dir = env.root.join("home");
@@ -272,6 +299,7 @@ esac
             inputs: Default::default(),
             files: Default::default(),
             sandbox: Some(lockout.clone()),
+            display_env: Default::default(),
         })
         .await
         .unwrap();
@@ -298,6 +326,15 @@ esac
     assert_eq!(
         std::fs::read_to_string(shared_steamrt.join("entry")).unwrap(),
         "legit-steamrt"
+    );
+    // Scratch write to steamrt3/var inside the sandbox must NOT have touched the host directory.
+    assert!(!shared_steamrt.join("var/runtime-scratch").exists());
+    // Child installer process spawned by setup.exe must have been waited on by sable-shim --reap
+    // and persisted its registry write before InstallDone (#10).
+    let user_reg = std::fs::read_to_string(lib_dir.join("locked-game/prefix/user.reg")).unwrap();
+    assert!(
+        user_reg.contains("\"Persisted\"=\"yes\""),
+        "background installer child registry write was lost: {user_reg:?}"
     );
 
     // The newly installed game must have Lockout persisted on its game config layer.

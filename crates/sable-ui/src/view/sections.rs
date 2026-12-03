@@ -648,18 +648,19 @@ pub(super) fn settings_page(app: &App) -> Element<'_, Message> {
         .style(btn_style(Btn::Primary(accent)))
         .on_press_maybe(enabled.then_some(Message::GlobalEdit(GlobalEdit::SandboxHomeSave)));
     let lockout_action: Element<'_, Message> = if sb.is_lockout() {
-        container(icon_label(
-            icons::shield(12.0, SANDBOX),
-            "Lockout active",
-            SANDBOX,
-        ))
-        .padding([5, 10])
-        .style(panel(
-            Some(Color { a: 0.14, ..SANDBOX }),
-            (Color { a: 0.45, ..SANDBOX }, 1.0, 999.0),
-            None,
-        ))
-        .into()
+        let label = if sb.block_x11 {
+            "Lockout active"
+        } else {
+            "Lockout active (X11 allowed)"
+        };
+        container(icon_label(icons::shield(12.0, SANDBOX), label, SANDBOX))
+            .padding([5, 10])
+            .style(panel(
+                Some(Color { a: 0.14, ..SANDBOX }),
+                (Color { a: 0.45, ..SANDBOX }, 1.0, 999.0),
+                None,
+            ))
+            .into()
     } else {
         button(icon_label(
             icons::shield(13.0, on_accent(SANDBOX)),
@@ -711,7 +712,7 @@ pub(super) fn settings_page(app: &App) -> Element<'_, Message> {
             hairline(),
             sb_row(
                 "Block host X11",
-                "Hide host X11 sockets to prevent keylogging and input escapes (requires Wayland or gamescope)",
+                "Hide host X11 sockets to prevent keylogging (requires Wayland; X11-only games & Wine < 10 need gamescope or this off)",
                 sb.block_x11,
                 SandboxToggle::BlockX11,
             ),

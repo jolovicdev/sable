@@ -161,6 +161,9 @@ pub struct SandboxSpec {
     pub extra_ro_binds: Vec<Utf8PathBuf>,
     #[serde(default)]
     pub extra_rw_binds: Vec<Utf8PathBuf>,
+    /// Additional host environment variable names to forward through `--clearenv`.
+    #[serde(default)]
+    pub pass_env: Vec<String>,
 }
 
 impl Default for SandboxSpec {
@@ -175,6 +178,7 @@ impl Default for SandboxSpec {
             sandbox_installers: false,
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
+            pass_env: Vec::new(),
         }
     }
 }
@@ -201,10 +205,13 @@ pub struct SandboxPatch {
     pub extra_ro_binds: Option<Vec<Utf8PathBuf>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_rw_binds: Option<Vec<Utf8PathBuf>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_env: Option<Vec<String>>,
 }
 
 impl SandboxPatch {
-    /// Patch that enables the full Lockout profile (preserving any custom extra bind mounts).
+    /// Patch that enables the full Lockout profile (preserving custom read-only binds
+    /// while clearing any extra writable host bind mounts).
     pub fn lockout() -> Self {
         Self {
             enabled: Some(true),
@@ -215,7 +222,8 @@ impl SandboxPatch {
             block_x11: Some(true),
             sandbox_installers: Some(true),
             extra_ro_binds: None,
-            extra_rw_binds: None,
+            extra_rw_binds: Some(Vec::new()),
+            pass_env: None,
         }
     }
 }
@@ -233,17 +241,18 @@ impl SandboxSpec {
             sandbox_installers: true,
             extra_ro_binds: Vec::new(),
             extra_rw_binds: Vec::new(),
+            pass_env: Vec::new(),
         }
     }
 
-    /// Whether all Lockout isolation rules are active.
+    /// Whether core Lockout isolation rules are active (without extra writable host binds).
     pub fn is_lockout(&self) -> bool {
         self.enabled
             && self.isolate_network
             && self.isolate_home
             && self.read_only_game_dir
-            && self.block_x11
             && self.sandbox_installers
+            && self.extra_rw_binds.is_empty()
     }
 
     pub fn apply_patch(&mut self, patch: &SandboxPatch) {
@@ -273,6 +282,9 @@ impl SandboxSpec {
         }
         if let Some(v) = &patch.extra_rw_binds {
             self.extra_rw_binds = v.clone();
+        }
+        if let Some(v) = &patch.pass_env {
+            self.pass_env = v.clone();
         }
     }
 }
@@ -770,11 +782,21 @@ mod tests {
 
         let mut custom = SandboxSpec {
             extra_ro_binds: vec!["/mods".into()],
+            extra_rw_binds: vec!["/host-rw".into()],
             ..SandboxSpec::default()
         };
         custom.apply_patch(&SandboxPatch::lockout());
         assert!(custom.is_lockout());
         assert_eq!(custom.extra_ro_binds, vec![Utf8PathBuf::from("/mods")]);
+        assert!(custom.extra_rw_binds.is_empty());
+
+        // Adding an extra writable bind invalidates the Lockout badge.
+        custom.extra_rw_binds.push("/host-rw".into());
+        assert!(!custom.is_lockout());
+        custom.extra_rw_binds.clear();
+        // X11-allowed Lockout still counts as Lockout active.
+        custom.block_x11 = false;
+        assert!(custom.is_lockout());
         assert!(SandboxSpec::lockout().is_lockout());
     }
 

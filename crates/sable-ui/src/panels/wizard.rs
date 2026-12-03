@@ -54,6 +54,9 @@ pub struct WizardState {
     pub lockout_enabled: bool,
     /// Whether host X11 should be blocked inside Lockout (auto-enabled on Wayland sessions).
     pub lockout_block_x11: bool,
+    /// Whether the game folder should be mounted read-only (defaults `false` for local `.exe`
+    /// so portable games can save next to their executable, and `true` for setup installers).
+    pub lockout_read_only_game_dir: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +80,7 @@ pub enum WizardMsg {
     Submit,
     LockoutToggle(bool),
     LockoutBlockX11(bool),
+    LockoutReadOnlyGameDir(bool),
     LockoutBack,
     LockoutConfirm,
     Started(Result<String, String>),
@@ -103,6 +107,23 @@ fn wayland_available() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+fn client_display_env() -> std::collections::BTreeMap<String, String> {
+    [
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        "XAUTHORITY",
+    ]
+    .into_iter()
+    .filter_map(|k| {
+        std::env::var(k)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| (k.to_string(), v))
+    })
+    .collect()
+}
+
 fn install_task(
     client: Arc<Client>,
     source: InstallSource,
@@ -115,6 +136,7 @@ fn install_task(
         inputs: Default::default(),
         files: Default::default(),
         sandbox,
+        display_env: client_display_env(),
     };
     wiz_task(
         async move { client.install(req).await.map_err(err) },
@@ -127,14 +149,17 @@ fn submit_add_local(
     w: &WizardState,
     sandbox: Option<sable_core::config::SandboxSpec>,
 ) -> Task<Message> {
+    let runner = if !w.runner.is_empty() {
+        w.runner.clone()
+    } else if is_windows_executable(&w.path, &w.runner, w.detected.as_ref()) {
+        "proton-umu".into()
+    } else {
+        "linux-native".into()
+    };
     let spec = AddLocalGame {
         title: w.title.trim().into(),
         executable: w.path.trim().into(),
-        runner: if w.runner.is_empty() {
-            "linux-native".into()
-        } else {
-            w.runner.clone()
-        },
+        runner,
         platform: None,
         args: sable_installer_args(&w.args),
         working_dir: None,
@@ -260,6 +285,8 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
                         w.lockout_prompt = true;
                         w.lockout_enabled = true;
                         w.lockout_block_x11 = wayland_available();
+                        // Default read_only_game_dir off for local .exe so portable games can save next to the exe.
+                        w.lockout_read_only_game_dir = false;
                         return Task::none();
                     }
                     let Some(c) = app.client.clone() else {
@@ -275,6 +302,7 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
                     w.lockout_prompt = true;
                     w.lockout_enabled = true;
                     w.lockout_block_x11 = wayland_available();
+                    w.lockout_read_only_game_dir = true;
                     return Task::none();
                 }
                 WizardKind::InstallFile => {
@@ -302,6 +330,9 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
         LockoutBlockX11(v) => {
             w.lockout_block_x11 = v;
         }
+        LockoutReadOnlyGameDir(v) => {
+            w.lockout_read_only_game_dir = v;
+        }
         LockoutBack => {
             w.lockout_prompt = false;
             w.error = None;
@@ -315,6 +346,7 @@ pub fn update_wizard(app: &mut App, msg: WizardMsg) -> Task<Message> {
             let sandbox = w.lockout_enabled.then(|| {
                 let mut sb = sable_core::config::SandboxSpec::lockout();
                 sb.block_x11 = w.lockout_block_x11;
+                sb.read_only_game_dir = w.lockout_read_only_game_dir;
                 sb
             });
             match w.kind {

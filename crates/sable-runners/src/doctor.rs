@@ -326,21 +326,5 @@ pub fn checks(
             Some("Install bubblewrap to enable per-game filesystem and network sandboxing."),
         )),
     }
-    match crate::sandbox::probe_landlock() {
-        Some(abi) => out.push(check(
-            "landlock",
-            "Linux Landlock LSM",
-            CheckStatus::Info,
-            format!("ABI v{abi} enabled"),
-            None,
-        )),
-        None => out.push(check(
-            "landlock",
-            "Linux Landlock LSM",
-            CheckStatus::Info,
-            "not enabled in kernel",
-            None,
-        )),
-    }
     out
 }

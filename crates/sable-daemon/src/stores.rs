@@ -782,6 +782,7 @@ pub async fn install(daemon: Arc<Daemon>, game_ref: &str) -> Result<String, Sabl
             inputs: BTreeMap::new(),
             files: BTreeMap::new(),
             sandbox: None,
+            display_env: BTreeMap::new(),
         };
         return crate::install::start_with_plan(
             daemon,

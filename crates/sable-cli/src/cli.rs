@@ -173,8 +173,11 @@ pub enum ConfigAction {
         #[arg(long)]
         off: bool,
         /// Allow host X11 inside Lockout (for non-Wayland desktops).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "block_x11")]
         allow_x11: bool,
+        /// Force blocking host X11 even if WAYLAND_DISPLAY is not set in the current shell.
+        #[arg(long)]
+        block_x11: bool,
     },
 }
 

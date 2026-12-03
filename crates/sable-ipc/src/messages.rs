@@ -339,6 +339,11 @@ pub struct InstallRequest {
     pub files: BTreeMap<String, Utf8PathBuf>,
     #[serde(default)]
     pub sandbox: Option<sable_core::config::SandboxSpec>,
+    /// Optional display environment forwarded by the invoking UI/CLI (`WAYLAND_DISPLAY`,
+    /// `XDG_RUNTIME_DIR`, `DISPLAY`, `XAUTHORITY`) as a fallback when `sabled` started
+    /// without the graphical session environment imported.
+    #[serde(default)]
+    pub display_env: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -359,6 +359,7 @@ async fn installer_uses_configured_runtime_and_respects_prefix_lock() {
             inputs: Default::default(),
             files: Default::default(),
             sandbox: None,
+            display_env: Default::default(),
         })
         .await
         .unwrap();
@@ -396,6 +397,7 @@ async fn installer_uses_configured_runtime_and_respects_prefix_lock() {
             inputs: Default::default(),
             files: Default::default(),
             sandbox: None,
+            display_env: Default::default(),
         })
         .await
         .unwrap();
@@ -665,4 +667,74 @@ exit 0
         !server_alive(),
         "shared wineserver survived after second sandboxed game exited"
     );
+}
+
+#[tokio::test]
+async fn sandboxed_install_refuses_active_shared_prefix() {
+    let mut env = Env::new();
+    fake_wine(&env.root);
+    env.start_daemon();
+    let client = env.client().await;
+    let mut events = client
+        .subscribe(Subscription {
+            logs: LogFilter::None,
+        })
+        .await
+        .unwrap();
+
+    let prefix = Utf8PathBuf::from_path_buf(env.root.join("shared-sb-install-pfx")).unwrap();
+    let holder = add_wine_game(&client, "SharedHolder", &prefix, "30").await;
+    let run = client.launch(holder.clone(), None).await.unwrap();
+    wait_for(&mut events, run.id, SessionState::Running).await;
+
+    let script = Utf8PathBuf::from_path_buf(env.root.join("sb-shared.sable.install.toml")).unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "name = \"Sandboxed Shared Inst\"\nrunner = \"wine\"\n\n[[steps]]\naction = \"create_prefix\"\nprefix = \"{prefix}\"\n\n[[steps]]\naction = \"write_file\"\npath = \"$GAMEDIR/app.exe\"\ncontent = \"MZ\"\n\n[game]\nexe = \"$GAMEDIR/app.exe\"\nprefix = \"{prefix}\"\n"
+        ),
+    )
+    .unwrap();
+    let mut lockout = sable_core::config::SandboxSpec::lockout();
+    lockout.block_x11 = false;
+    let task = client
+        .install(sable_ipc::InstallRequest {
+            source: sable_ipc::InstallSource::File(script),
+            version: None,
+            target_dir: Some(
+                Utf8PathBuf::from_path_buf(env.root.join("lib/sb-shared-inst")).unwrap(),
+            ),
+            inputs: Default::default(),
+            files: Default::default(),
+            sandbox: Some(lockout),
+            display_env: Default::default(),
+        })
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = events.recv().await {
+            if let Event::InstallDone { task_id, error, .. } = ev
+                && task_id == task
+            {
+                return error;
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert!(
+        err.as_deref()
+            .is_some_and(|e| e.contains("currently in use") && e.contains("wineserver")),
+        "expected shared-prefix wineserver refusal, got {err:?}"
+    );
+
+    client
+        .ack(Request::KillWineServer {
+            game: holder,
+            force: true,
+        })
+        .await
+        .unwrap();
+    wait_for(&mut events, run.id, SessionState::Exited).await;
 }
