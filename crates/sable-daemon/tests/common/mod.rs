@@ -14,22 +14,26 @@ use sable_ipc::client::Client;
 pub fn bin_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let status = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--bins",
-                "-p",
-                "sable-daemon",
-                "-p",
-                "sable-shim",
-                "-p",
-                "sable-testbins",
-            ])
-            .current_dir(&workspace)
-            .status()
-            .expect("cargo build");
-        assert!(status.success(), "building helper binaries failed");
+        // Cargo already builds `sabled` whenever an integration test references
+        // `CARGO_BIN_EXE_sabled`. Only the lightweight helper crates need an
+        // explicit build, and CI / nextest runs can prebuild them once and set
+        // `SABLE_TEST_BINS_PREBUILT=1` to avoid spawning Cargo per test process.
+        if std::env::var_os("SABLE_TEST_BINS_PREBUILT").is_none() {
+            let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let status = Command::new(env!("CARGO"))
+                .args([
+                    "build",
+                    "--bins",
+                    "-p",
+                    "sable-shim",
+                    "-p",
+                    "sable-testbins",
+                ])
+                .current_dir(&workspace)
+                .status()
+                .expect("cargo build");
+            assert!(status.success(), "building helper binaries failed");
+        }
         Path::new(env!("CARGO_BIN_EXE_sabled"))
             .parent()
             .unwrap()

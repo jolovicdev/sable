@@ -16,12 +16,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
 
@@ -50,12 +51,25 @@ jobs:
         with:
           components: rust-src
 
+      - name: Install cargo-nextest and mold
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,mold
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          cache-on-failure: true
 
       - name: Run tests
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          SABLE_TEST_BINS_PREBUILT: 1
         run: |
-          cargo test --workspace --exclude sable-ui
-          cargo test -p sable-ui --lib --test state
+          cargo build --bins -p sable-shim -p sable-testbins
+          cargo nextest run --workspace --exclude sable-ui
+          cargo nextest run -p sable-ui --lib --test state
 
       - name: Package release artifacts
         env:
