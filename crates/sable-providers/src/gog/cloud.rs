@@ -114,16 +114,31 @@ pub enum Resolution {
 }
 
 /// Local save files keyed by their cloud name.
+///
+/// A save location that does not exist yields no files. Any other directory that
+/// cannot be read is an error: treating it as empty would plan its cloud copies for
+/// deletion.
 pub fn scan_local(locations: &[SaveLocation]) -> Result<BTreeMap<String, Utf8PathBuf>, SableError> {
     let mut out = BTreeMap::new();
     for loc in locations {
         let mut stack = vec![loc.path.clone()];
         while let Some(dir) = stack.pop() {
-            let Ok(entries) = dir.read_dir_utf8() else {
-                continue;
+            let entries = match dir.read_dir_utf8() {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == loc.path => continue,
+                Err(e) => {
+                    return Err(SableError::invalid(format!(
+                        "cannot read save directory {dir}: {e}"
+                    )));
+                }
             };
-            for entry in entries.flatten() {
-                let path = entry.path().to_path_buf();
+            for entry in entries {
+                let path = entry
+                    .map_err(|e| {
+                        SableError::invalid(format!("cannot read save directory {dir}: {e}"))
+                    })?
+                    .path()
+                    .to_path_buf();
                 if path.is_dir() {
                     stack.push(path);
                 } else if let Ok(rel) = path.strip_prefix(&loc.path) {
@@ -214,22 +229,32 @@ impl CloudClient<'_> {
         Ok(out)
     }
 
+    /// Every file in the cloud. A listing that is not an array of named, hashed files
+    /// is an error: dropping entries would make their local copies look deleted.
     pub async fn list(&self) -> Result<Vec<RemoteFile>, SableError> {
         let doc: Value = send_json(
             self.req(Method::GET, "")
                 .header("Accept", "application/json"),
         )
         .await?;
-        Ok(json_arr(&doc)
+        let files = doc
+            .as_array()
+            .ok_or_else(|| SableError::invalid("cloud file listing is not an array"))?;
+        files
             .iter()
-            .filter_map(|f| {
-                Some(RemoteFile {
-                    name: json_str(f, "name")?.into(),
-                    md5: json_str(f, "hash")?.into(),
+            .map(|f| {
+                let (Some(name), Some(md5)) = (json_str(f, "name"), json_str(f, "hash")) else {
+                    return Err(SableError::invalid(format!(
+                        "cloud file listing has an entry without a name or hash: {f}"
+                    )));
+                };
+                Ok(RemoteFile {
+                    name: name.into(),
+                    md5: md5.into(),
                     last_modified: json_str(f, "last_modified").map(str::to_string),
                 })
             })
-            .collect())
+            .collect()
     }
 
     /// Stores `data` the way Galaxy does (gzip level 6, zero mtime) and returns the

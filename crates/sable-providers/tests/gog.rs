@@ -669,6 +669,81 @@ fn missing_save_location_downloads_instead_of_deleting_the_cloud_copy() {
     assert_eq!(plan.download, ["saves/slot1.sav"]);
 }
 
+#[test]
+fn unreadable_save_directories_fail_the_scan_instead_of_looking_empty() {
+    let (_d, root) = temp();
+    let saves = root.join("saves");
+    std::fs::create_dir_all(saves.join("slot1")).unwrap();
+    std::fs::write(saves.join("slot1/save.dat"), b"progress").unwrap();
+    std::fs::write(root.join("not-a-dir"), b"").unwrap();
+
+    // A path that cannot be listed (here: one under a regular file) is an error.
+    let blocked = vec![SaveLocation {
+        name: "saves".into(),
+        path: root.join("not-a-dir/saves"),
+    }];
+    assert!(cloud::scan_local(&blocked).is_err());
+
+    // A subdirectory without read permission is an error too (root ignores modes).
+    use std::os::unix::fs::PermissionsExt;
+    let slot = saves.join("slot1");
+    std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = std::fs::read_dir(&slot).is_err();
+    let locations = vec![SaveLocation {
+        name: "saves".into(),
+        path: saves.clone(),
+    }];
+    let scanned = cloud::scan_local(&locations);
+    std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if locked {
+        assert!(scanned.is_err(), "{scanned:?}");
+    }
+
+    // A location that does not exist yet has no files.
+    let missing = vec![SaveLocation {
+        name: "saves".into(),
+        path: root.join("missing"),
+    }];
+    assert!(cloud::scan_local(&missing).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_cloud_listings_are_errors() {
+    let endpoints_server = MockServer::start().await;
+    let endpoints = Endpoints::all(&endpoints_server.uri());
+    let client = reqwest::Client::new();
+    for body in [
+        serde_json::json!({"error": "maintenance"}),
+        serde_json::json!([
+            {"name": "saves/slot1.sav", "hash": "abc"},
+            {"name": "saves/slot2.sav"}
+        ]),
+    ] {
+        endpoints_server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/4242/5555"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&endpoints_server)
+            .await;
+        let result = cloud_client(&endpoints, &client).list().await;
+        assert!(result.is_err(), "{body} was accepted: {result:?}");
+    }
+
+    endpoints_server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/4242/5555"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&endpoints_server)
+        .await;
+    assert!(
+        cloud_client(&endpoints, &client)
+            .list()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn identical_copies_are_recorded_so_later_edits_upload() {
     let server = MockServer::start().await;
