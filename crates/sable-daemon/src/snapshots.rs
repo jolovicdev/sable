@@ -144,6 +144,9 @@ fn remove_any(path: &Utf8Path) -> std::io::Result<()> {
 /// because `source` may be on another filesystem, and swapped in atomically; the old
 /// copy is deleted only once the new one is in place.
 fn replace_with(source: &Utf8Path, target: &Utf8Path) -> Result<(), SableError> {
+    // Without this a trailing `/` would put the staging copy inside the target.
+    let target: Utf8PathBuf = target.components().collect();
+    let target = target.as_path();
     ensure_parent(target)?;
     let incoming = Utf8PathBuf::from(format!("{target}.sable-restore"));
     remove_any(&incoming)?;
@@ -277,6 +280,31 @@ mod tests {
         assert_eq!(restore_archive(&snap).unwrap(), vec![saves.clone()]);
         assert_eq!(std::fs::read(saves.join("slot1.sav")).unwrap(), b"level 3");
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn save_paths_with_a_trailing_slash_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let saves = root.join("saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join("slot1.sav"), b"level 3").unwrap();
+        let configured = Utf8PathBuf::from(format!("{saves}/"));
+        let snap = create(
+            &root.join("snapshots"),
+            GameId::new(),
+            None,
+            SnapshotTrigger::Manual,
+            std::slice::from_ref(&configured),
+        )
+        .unwrap()
+        .unwrap();
+        std::fs::write(saves.join("slot1.sav"), b"level 4").unwrap();
+
+        restore_archive(&snap).unwrap();
+        assert_eq!(std::fs::read(saves.join("slot1.sav")).unwrap(), b"level 3");
+        assert_eq!(std::fs::read_dir(&saves).unwrap().count(), 1);
+        assert!(!root.join("saves.sable-restore").exists());
     }
 
     #[test]
