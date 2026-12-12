@@ -49,6 +49,16 @@ fn invalid(e: impl std::fmt::Display) -> SableError {
     SableError::invalid(e.to_string())
 }
 
+/// `path` relative to `base` when it lies inside it, so a target follows the bundled
+/// files to wherever they are imported; otherwise `path` unchanged.
+fn portable_path(path: &Utf8Path, base: Option<&Utf8Path>) -> String {
+    match base.and_then(|b| path.strip_prefix(b).ok()) {
+        Some(rel) if rel.as_str().is_empty() => ".".into(),
+        Some(rel) => rel.to_string(),
+        None => path.to_string(),
+    }
+}
+
 pub async fn export(
     daemon: &Daemon,
     game_ref: &str,
@@ -73,6 +83,7 @@ pub async fn export(
             game.title
         )));
     }
+    let files_root = game.install_dir.as_deref().filter(|_| include_files);
     let meta = BundleGame {
         format: FORMAT_VERSION,
         title: game.title,
@@ -89,9 +100,9 @@ pub async fn export(
             .into_iter()
             .map(|t| BundleTarget {
                 name: t.name,
-                executable: t.executable.to_string(),
+                executable: portable_path(&t.executable, files_root),
                 args: t.args,
-                working_dir: t.working_dir.map(|w| w.to_string()),
+                working_dir: t.working_dir.map(|w| portable_path(&w, files_root)),
             })
             .collect(),
     };

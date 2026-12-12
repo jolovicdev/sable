@@ -32,11 +32,12 @@ async fn export_and_import_round_trip_with_files() {
     let added = client
         .add_local_game(AddLocalGame {
             title: "Tux Racer".into(),
-            executable: "run.sh".into(),
+            // Absolute paths inside the install dir must follow the files.
+            executable: game_dir.join("run.sh"),
             runner: "linux-native".into(),
             platform: None,
             args: vec!["--fullscreen".into()],
-            working_dir: None,
+            working_dir: Some(game_dir.join("data")),
             install_dir: Some(game_dir.clone()),
             sandbox: None,
         })
@@ -94,6 +95,13 @@ async fn export_and_import_round_trip_with_files() {
         Some(root.join("restored/tux").as_path())
     );
     assert_eq!(detail.targets[0].args, ["--fullscreen"]);
+    assert_eq!(detail.targets[0].executable, "run.sh");
+    assert_eq!(
+        detail.targets[0].working_dir.as_deref(),
+        Some("data".into())
+    );
+    // The original files are gone, so the launch below can only use the restored copy.
+    std::fs::remove_dir_all(&game_dir).unwrap();
     assert_eq!(
         std::fs::read(root.join("restored/tux/data/level1.dat")).unwrap(),
         vec![7u8; 4096]
