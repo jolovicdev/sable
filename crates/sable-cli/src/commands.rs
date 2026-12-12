@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use camino::Utf8PathBuf;
+use sable_core::config::SandboxPatch;
 use sable_core::{ConfigPatch, WineTool};
 use sable_ipc::client::Client;
 use sable_ipc::{MediaInput, Request, Response, Subscription};
@@ -225,44 +226,44 @@ pub async fn cmd_store(client: &Client, action: StoreAction) -> CliResult {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn edit_config(
+/// Updates a configuration layer in one daemon transaction, so concurrent edits to
+/// the same layer cannot overwrite each other. `clear` runs before `set`.
+async fn patch_config(
     client: &Client,
     scope: &str,
-    f: impl FnOnce(ConfigPatch) -> CliResult<ConfigPatch>,
+    set: ConfigPatch,
+    clear: Vec<String>,
+    sandbox: Option<SandboxPatch>,
 ) -> CliResult<()> {
-    let scope = scope_of(scope);
-    let req = Request::GetConfig {
-        scope: scope.clone(),
+    let req = Request::PatchConfig {
+        scope: scope_of(scope),
+        set,
+        clear,
+        sandbox,
+        mangohud_enabled: None,
     };
-    let patch = f(rpc!(client, req => Response::Config).unwrap_or_default())?;
-    client.ack(Request::SetConfig { scope, patch }).await?;
+    rpc!(client, req => Response::Config);
     Ok(())
 }
 
-/// Applies a JSON patch to a configuration layer. Map fields (`env`, `dll_overrides`,
-/// `runner_options`) gain or replace the entries the patch names; any other field is
-/// replaced whole.
-pub fn merge_patch(current: &ConfigPatch, patch: &str) -> CliResult<ConfigPatch> {
-    const MAP_FIELDS: [&str; 3] = ["env", "dll_overrides", "runner_options"];
-    let mut merged = serde_json::to_value(current)?;
+/// Splits a JSON patch for a configuration layer into the fields to set and the
+/// fields to clear. Map fields (`env`, `dll_overrides`, `runner_options`) gain or
+/// replace the entries the patch names; any other field is replaced whole, and a
+/// `null` field is cleared.
+pub fn split_patch(patch: &str) -> CliResult<(ConfigPatch, Vec<String>)> {
     let update: serde_json::Value =
         serde_json::from_str(patch).map_err(|e| format!("the patch is not valid JSON: {e}"))?;
-    let (Some(dst), Some(src)) = (merged.as_object_mut(), update.as_object()) else {
+    let serde_json::Value::Object(mut fields) = update else {
         return Err("the patch must be a JSON object".into());
     };
-    for (key, value) in src {
-        match (dst.get_mut(key), value) {
-            (Some(serde_json::Value::Object(have)), serde_json::Value::Object(add))
-                if MAP_FIELDS.contains(&key.as_str()) =>
-            {
-                have.extend(add.clone());
-            }
-            _ => {
-                dst.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    Ok(serde_json::from_value(merged)?)
+    let clear: Vec<String> = fields
+        .iter()
+        .filter(|(_, v)| v.is_null())
+        .map(|(k, _)| k.clone())
+        .collect();
+    fields.retain(|_, v| !v.is_null());
+    let set = serde_json::from_value(serde_json::Value::Object(fields))?;
+    Ok((set, clear))
 }
 
 pub async fn cmd_config(client: &Client, action: ConfigAction) -> CliResult {
@@ -289,16 +290,25 @@ pub async fn cmd_config(client: &Client, action: ConfigAction) -> CliResult {
             }
         }
         ConfigAction::Set { scope, patch } => {
-            edit_config(client, &scope, |current| merge_patch(&current, &patch)).await?;
+            let (set, clear) = split_patch(&patch)?;
+            patch_config(client, &scope, set, clear, None).await?;
             println!("Saved");
         }
         ConfigAction::Reset { scope, field } => {
-            edit_config(client, &scope, |mut cur| {
-                if !cur.clear(&field) {
-                    return Err(format!("{field} is not set in that layer").into());
-                }
-                Ok(cur)
-            })
+            let req = Request::GetConfig {
+                scope: scope_of(&scope),
+            };
+            let mut current = rpc!(client, req => Response::Config).unwrap_or_default();
+            if !current.clear(&field) {
+                return Err(format!("{field} is not set in that layer").into());
+            }
+            patch_config(
+                client,
+                &scope,
+                ConfigPatch::default(),
+                vec![field.clone()],
+                None,
+            )
             .await?;
             println!("Reset {field}");
         }
@@ -316,20 +326,24 @@ pub async fn cmd_config(client: &Client, action: ConfigAction) -> CliResult {
             } else {
                 has_wayland
             };
-            edit_config(client, &scope, |mut cur| {
-                if off {
-                    let mut sb = cur.sandbox.unwrap_or_default();
-                    sb.enabled = false;
-                    cur.sandbox = Some(sb);
-                } else {
-                    let mut sb = cur.sandbox.unwrap_or_default();
-                    let mut patch = sable_core::config::SandboxPatch::lockout();
-                    patch.block_x11 = Some(effective_block_x11);
-                    sb.apply_patch(&patch);
-                    cur.sandbox = Some(sb);
+            let sandbox = if off {
+                SandboxPatch {
+                    enabled: Some(false),
+                    ..SandboxPatch::default()
                 }
-                Ok(cur)
-            })
+            } else {
+                SandboxPatch {
+                    block_x11: Some(effective_block_x11),
+                    ..SandboxPatch::lockout()
+                }
+            };
+            patch_config(
+                client,
+                &scope,
+                ConfigPatch::default(),
+                Vec::new(),
+                Some(sandbox),
+            )
             .await?;
             if off {
                 println!("Lockout disabled for {scope}");
@@ -354,26 +368,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_patches_add_map_entries_and_replace_other_fields() {
-        let first = merge_patch(
-            &ConfigPatch::default(),
-            r#"{"env": {"A": {"op": "set", "value": "1"}}, "gamemode": true}"#,
-        )
-        .unwrap();
-        let second = merge_patch(
-            &first,
-            r#"{"env": {"B": {"op": "unset"}}, "gamemode": false}"#,
+    fn config_patches_split_into_fields_to_set_and_clear() {
+        let (set, clear) = split_patch(
+            r#"{"env": {"A": {"op": "set", "value": "1"}, "B": {"op": "unset"}},
+                "gamemode": false, "runtime_id": null}"#,
         )
         .unwrap();
         assert_eq!(
-            second.env,
+            set.env,
             [
                 ("A".to_string(), EnvOp::set("1")),
                 ("B".to_string(), EnvOp::Unset)
             ]
             .into()
         );
-        assert_eq!(second.gamemode, Some(false));
-        assert!(merge_patch(&second, "[1]").is_err());
+        assert_eq!(set.gamemode, Some(false));
+        assert_eq!(set.runtime_id, None);
+        assert_eq!(clear, ["runtime_id"]);
+        assert!(split_patch("[1]").is_err());
+        assert!(split_patch("{").is_err());
     }
 }
