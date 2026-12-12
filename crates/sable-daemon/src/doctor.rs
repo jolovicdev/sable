@@ -56,13 +56,13 @@ pub async fn run(daemon: &Daemon) -> DoctorReport {
             "proc-children",
             "Process tree tracking",
             children,
-            CheckStatus::Fail,
+            CheckStatus::Info,
             if children {
                 "/proc task children files are available".into()
             } else {
                 "kernel lacks CONFIG_PROC_CHILDREN".into()
             },
-            "Sessions cannot follow child processes on this kernel.",
+            "Sessions follow child processes by scanning every /proc/<pid>/stat, which is slower.",
         ),
         (
             "shim",
