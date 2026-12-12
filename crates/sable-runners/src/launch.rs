@@ -128,6 +128,15 @@ fn working_dir(game: &Game, target: &LaunchTarget, exe: &Utf8Path) -> Utf8PathBu
             _ => dir.clone(),
         };
     }
+    // Steam and Flatpak targets name a store URL or an app id, not a file, so their
+    // parent is no directory.
+    if matches!(game.runner_kind, RunnerKind::Steam | RunnerKind::Flatpak) {
+        return game
+            .install_dir
+            .clone()
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(|| Utf8PathBuf::from("/"));
+    }
     exe.parent()
         .filter(|p| !p.as_str().is_empty())
         .map(Utf8Path::to_path_buf)
@@ -656,4 +665,24 @@ pub fn prepare(
         effective_home: effective_sandbox_home,
         config,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_url_targets_run_from_the_install_dir_or_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let mut game = Game::new("Steam Game", RunnerKind::Steam, "steam", 0);
+        game.install_dir = Some(install.clone());
+        let target = LaunchTarget::new(game.id, "Primary", "steam://rungameid/620");
+        let exe = target.resolved_executable(game.install_dir.as_deref());
+        assert_eq!(working_dir(&game, &target, &exe), install);
+
+        game.install_dir = Some(install.join("not-installed"));
+        let exe = target.resolved_executable(game.install_dir.as_deref());
+        assert_eq!(working_dir(&game, &target, &exe), Utf8PathBuf::from("/"));
+    }
 }
