@@ -19,7 +19,7 @@ use sable_providers::gog::cloud::{self, CloudClient, SaveLocation, SyncState};
 use sable_providers::gog::depot::{Downloader, PauseHandle};
 use sable_providers::itch::Itch;
 use sable_providers::secrets::{BoxFuture, Keyring, MemoryStore, SecretStore};
-use sable_providers::store::{StoreGame, StoreInstall, StoreProvider};
+use sable_providers::store::{InstalledLaunch, StoreGame, StoreInstall, StoreProvider};
 use tokio::sync::OnceCell;
 
 use crate::library::{self, NewGame};
@@ -106,6 +106,7 @@ impl Ctx {
             }),
             "epic" => Box::new(Legendary {
                 program: tool("legendary")?,
+                config_dir: legendary_config_dir(&self.home),
             }),
             "amazon" => Box::new(Nile {
                 program: tool("nile")?,
@@ -687,6 +688,7 @@ async fn run_store_install(
     daemon: Arc<Daemon>,
     id: String,
     game: Game,
+    source: GameSource,
     target: Utf8PathBuf,
     plan: StoreInstall,
 ) {
@@ -694,9 +696,14 @@ async fn run_store_install(
     let emitter = ProgressEmitter::new(daemon.clone(), id.clone());
     emitter.emit(&label, 0, None, Some(0));
     let result: Result<(), SableError> = async {
-        let (dir, exe) = match plan {
+        let (dir, launch) = match plan {
             StoreInstall::GogBuild { product, .. } => {
-                install_gog(&daemon, &emitter, &game, &product).await?
+                let (dir, exe) = install_gog(&daemon, &emitter, &game, &product).await?;
+                let launch = exe.map(|executable| InstalledLaunch {
+                    executable,
+                    args: Vec::new(),
+                });
+                (dir, launch)
             }
             StoreInstall::External { program, args } => {
                 let status = tokio::process::Command::new(&program)
@@ -707,21 +714,29 @@ async fn run_store_install(
                 if !status.success() {
                     return Err(unsupported(format!("{program} exited with {status}")));
                 }
-                (target, None)
+                let launch = Ctx::new(&daemon)
+                    .await?
+                    .provider(&source.provider)?
+                    .installed_launch(&source.external_id, &target);
+                (target, launch)
             }
             StoreInstall::Plan(_) => {
                 return Err(SableError::internal("store plans are started above"));
             }
         };
-        let target_row = exe.map(|exe| LaunchTarget::new(game.id, "Primary", exe));
-        let (now, gid) = (unix_now(), game.id);
+        let target_row = launch.as_ref().map(|l| {
+            let mut t = LaunchTarget::new(game.id, "Primary", l.executable.as_str());
+            t.args = l.args.clone();
+            t
+        });
+        let (now, gid, install_dir) = (unix_now(), game.id, dir.clone());
         daemon
             .db
             .write(move |tx| {
                 let mut row =
                     games::get(tx, gid)?.ok_or_else(|| SableError::not_found("game", gid))?;
                 row.install_state = InstallState::Installed;
-                row.install_dir = Some(dir);
+                row.install_dir = Some(install_dir);
                 row.install_dir_managed = true;
                 row.installed_at = Some(now);
                 row.updated_at = now;
@@ -733,15 +748,21 @@ async fn run_store_install(
                 Ok(())
             })
             .await?;
+        daemon.emit(Event::LibraryChanged {
+            game: Some(game.id),
+        });
+        // The files are in place and recorded, so uninstall still cleans them up.
+        if launch.is_none() {
+            return Err(SableError::invalid(format!(
+                "{} was installed to {dir}, but its executable could not be found; \
+                 add a launch target for it",
+                game.title
+            )));
+        }
         Ok(())
     }
     .await;
     let error = result.as_ref().err().map(ToString::to_string);
-    if result.is_ok() {
-        daemon.emit(Event::LibraryChanged {
-            game: Some(game.id),
-        });
-    }
     emitter.finish(&label, error.clone());
     daemon.emit(Event::InstallDone {
         task_id: id,
@@ -794,7 +815,14 @@ pub async fn install(daemon: Arc<Daemon>, game_ref: &str) -> Result<String, Sabl
         .await;
     }
     let id = task_id("store");
-    tokio::spawn(run_store_install(daemon, id.clone(), game, target, plan));
+    tokio::spawn(run_store_install(
+        daemon,
+        id.clone(),
+        game,
+        source,
+        target,
+        plan,
+    ));
     Ok(id)
 }
 

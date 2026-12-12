@@ -9,7 +9,7 @@
 
 use camino::{Utf8Path, Utf8PathBuf};
 use sable_providers::cli_stores::{Legendary, Nile, find_tool};
-use sable_providers::store::{StoreInstall, StoreProvider};
+use sable_providers::store::{InstalledLaunch, StoreInstall, StoreProvider};
 
 /// Tests in this file write executables and run them. A test that forks while another
 /// still holds a freshly written script open makes exec fail with "Text file busy", so
@@ -54,7 +54,10 @@ async fn legendary_library_auth_and_install_commands() {
     );
     let program = find_tool("legendary", &tools).unwrap();
     assert_eq!(program, tools.join("legendary"));
-    let epic = Legendary { program };
+    let epic = Legendary {
+        program,
+        config_dir: root.join("config/legendary"),
+    };
     assert_eq!(
         epic.auth_url().as_deref(),
         Some("https://legendary.gl/epiclogin")
@@ -81,6 +84,27 @@ async fn legendary_library_auth_and_install_commands() {
         .status()
         .unwrap();
     assert!(status.success());
+    let hades = root.join("Games/hades");
+    assert_eq!(epic.installed_launch("Sugar", &hades), None);
+    std::fs::create_dir_all(root.join("config/legendary")).unwrap();
+    std::fs::write(
+        root.join("config/legendary/installed.json"),
+        serde_json::json!({
+            "Sugar": {
+                "app_name": "Sugar", "install_path": hades.as_str(),
+                "executable": "x64\\Hades.exe", "launch_parameters": "-vulkan \"-lang en\""
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        epic.installed_launch("Sugar", &hades),
+        Some(InstalledLaunch {
+            executable: "x64/Hades.exe".into(),
+            args: vec!["-vulkan".into(), "-lang en".into()],
+        })
+    );
     epic.uninstall("Sugar").await.unwrap();
     let calls = std::fs::read_to_string(&log).unwrap();
     let lines: Vec<&str> = calls.lines().collect();
@@ -140,6 +164,21 @@ async fn nile_library_and_install_commands() {
             .unwrap()
             .success()
     );
+    let grid = root.join("Games/grid");
+    assert_eq!(amazon.installed_launch("amzn1.adg.product.2", &grid), None);
+    std::fs::create_dir_all(&grid).unwrap();
+    std::fs::write(
+        grid.join("fuel.json"),
+        r#"{"SchemaVersion": "2", "Main": {"Command": "bin\\Grid.exe", "Args": ["-dx12"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        amazon.installed_launch("amzn1.adg.product.2", &grid),
+        Some(InstalledLaunch {
+            executable: "bin/Grid.exe".into(),
+            args: vec!["-dx12".into()],
+        })
+    );
     amazon.uninstall("amzn1.adg.product.2").await.unwrap();
     let calls = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
@@ -165,6 +204,7 @@ async fn tool_failures_surface_as_errors() {
     );
     let epic = Legendary {
         program: root.join("legendary"),
+        config_dir: root.join("config/legendary"),
     };
     let err = epic.sync_library().await.unwrap_err();
     assert!(err.to_string().contains("No saved credentials"), "{err}");

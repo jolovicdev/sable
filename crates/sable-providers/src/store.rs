@@ -31,6 +31,14 @@ pub enum StoreInstall {
     },
 }
 
+/// A game's entry point as the store's tool recorded it after an install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledLaunch {
+    /// Relative to the install directory, with `/` separators.
+    pub executable: String,
+    pub args: Vec<String>,
+}
+
 pub trait StoreProvider: Send + Sync {
     fn id(&self) -> &'static str;
     /// Where the user signs in, if the store uses a browser login.
@@ -43,6 +51,15 @@ pub trait StoreProvider: Send + Sync {
         external_id: &'a str,
         target: &'a camino::Utf8Path,
     ) -> BoxFuture<'a, Result<StoreInstall, SableError>>;
+    /// The entry point of a game that [`StoreInstall::External`] installed into
+    /// `install_dir`, read from the store tool's own records.
+    fn installed_launch(
+        &self,
+        _external_id: &str,
+        _install_dir: &camino::Utf8Path,
+    ) -> Option<InstalledLaunch> {
+        None
+    }
     /// Notifies an external store tool that a game has been uninstalled.
     fn uninstall<'a>(&'a self, _external_id: &'a str) -> BoxFuture<'a, Result<(), SableError>> {
         Box::pin(async { Ok(()) })

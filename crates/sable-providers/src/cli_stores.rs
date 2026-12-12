@@ -5,8 +5,8 @@ use sable_core::SableError;
 use serde_json::Value;
 
 use crate::secrets::BoxFuture;
-use crate::store::{StoreGame, StoreInstall, StoreProvider};
-use crate::{json_arr, json_str};
+use crate::store::{InstalledLaunch, StoreGame, StoreInstall, StoreProvider};
+use crate::{json_arr, json_str, read_json};
 
 /// Finds a store tool on `PATH` or in Sable's tools directory.
 pub fn find_tool(name: &str, tools_dir: &Utf8Path) -> Option<Utf8PathBuf> {
@@ -49,8 +49,25 @@ fn external(
     Box::pin(async move { Ok(plan) })
 }
 
+/// The entry point an Amazon game declares in the `fuel.json` at its root.
+pub(crate) fn fuel_launch(install_dir: &Utf8Path) -> Option<InstalledLaunch> {
+    let fuel = read_json(&install_dir.join("fuel.json"))?;
+    let executable = fuel.pointer("/Main/Command")?.as_str()?.replace('\\', "/");
+    let args = fuel
+        .pointer("/Main/Args")
+        .map(json_arr)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    Some(InstalledLaunch { executable, args })
+}
+
 pub struct Legendary {
     pub program: Utf8PathBuf,
+    /// Holds legendary's `installed.json`.
+    pub config_dir: Utf8PathBuf,
 }
 
 impl StoreProvider for Legendary {
@@ -106,6 +123,16 @@ impl StoreProvider for Legendary {
             &self.program,
             &["install", id, "-y", "--game-folder", target.as_str()],
         )
+    }
+
+    fn installed_launch(&self, id: &str, _install_dir: &Utf8Path) -> Option<InstalledLaunch> {
+        let installed = read_json(&self.config_dir.join("installed.json"))?;
+        let game = installed.get(id)?;
+        let executable = json_str(game, "executable")?.replace('\\', "/");
+        let args = json_str(game, "launch_parameters")
+            .and_then(|a| sable_installer::lutris::split_args(a).ok())
+            .unwrap_or_default();
+        Some(InstalledLaunch { executable, args })
     }
 
     fn uninstall<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), SableError>> {
@@ -166,6 +193,10 @@ impl StoreProvider for Nile {
         target: &'a Utf8Path,
     ) -> BoxFuture<'a, Result<StoreInstall, SableError>> {
         external(&self.program, &["install", id, "--path", target.as_str()])
+    }
+
+    fn installed_launch(&self, _id: &str, install_dir: &Utf8Path) -> Option<InstalledLaunch> {
+        fuel_launch(install_dir)
     }
 
     fn uninstall<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), SableError>> {

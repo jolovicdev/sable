@@ -287,6 +287,72 @@ async fn store_install_refuses_an_existing_folder() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epic_install_creates_the_launch_target_legendary_recorded() {
+    let mut env = Env::new();
+    let root = Utf8PathBuf::from_path_buf(env.root.clone()).unwrap();
+    let library = root.join("library");
+    let config = root.join("legendary-config");
+    env.extra_env = vec![
+        ("SABLE_LIBRARY_DIR".into(), library.to_string()),
+        ("SABLE_SECRET_STORE".into(), "memory".into()),
+        ("LEGENDARY_CONFIG_PATH".into(), config.to_string()),
+    ];
+    let tools = root.join("data/sable/tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    // `install <app> -y --game-folder <dir>` writes the game and legendary's record of it.
+    std::fs::write(
+        tools.join("legendary"),
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  list) echo '[{{\"app_name\":\"Sugar\",\"app_title\":\"Hades\"}}]' ;;\n  \
+             install) mkdir -p \"$5/x64\" {config} && echo game > \"$5/x64/Hades.exe\" && \
+             printf '{{\"Sugar\": {{\"install_path\": \"%s\", \"executable\": \"x64\\\\\\\\Hades.exe\", \
+             \"launch_parameters\": \"-vulkan\"}}}}' \"$5\" > {config}/installed.json ;;\nesac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        tools.join("legendary"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    env.start_daemon();
+    let client = env.client().await;
+    client
+        .call(Request::StoreSync {
+            store: "epic".into(),
+        })
+        .await
+        .unwrap();
+
+    let mut events = client.subscribe(Subscription::default()).await.unwrap();
+    let Response::Task(task) = client
+        .call(Request::StoreInstall {
+            game: "hades".into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let (game, error) = wait_done(&mut events, &task).await;
+    assert_eq!(error, None);
+    assert_eq!(game.as_deref(), Some("hades"));
+
+    let detail = client.get_game("hades".into()).await.unwrap();
+    let [target] = detail.targets.as_slice() else {
+        panic!("{:?}", detail.targets)
+    };
+    assert_eq!(target.executable, "x64/Hades.exe");
+    assert_eq!(target.args, ["-vulkan"]);
+    assert_eq!(detail.game.default_target_id, Some(target.id));
+    assert!(
+        target
+            .resolved_executable(detail.game.install_dir.as_deref())
+            .is_file()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn services_artwork_metadata_achievements_and_sandbox_end_to_end() {
     let server = MockServer::start().await;
     let png_bytes = {

@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use sable_core::EnvOp;
-use serde_json::Value;
 
 use crate::model::{ImportReport, ImportedGame};
 use crate::{json_arr as arr, json_str as s, read_json, xdg_dir};
@@ -255,20 +254,8 @@ pub fn import(root: &Utf8Path) -> ImportReport {
                 continue;
             };
             let dir = Utf8PathBuf::from(path);
-            let fuel = read_json(&dir.join("fuel.json"));
-            let exe = fuel
-                .as_ref()
-                .and_then(|f| f.pointer("/Main/Command")?.as_str())
-                .map(|e| e.replace('\\', "/"));
-            let args = fuel
-                .as_ref()
-                .and_then(|f| f.pointer("/Main/Args"))
-                .map(arr)
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
+            let (exe, args) = crate::cli_stores::fuel_launch(&dir)
+                .map_or((None, Vec::new()), |l| (Some(l.executable), l.args));
             let title = titles
                 .get(app)
                 .cloned()
