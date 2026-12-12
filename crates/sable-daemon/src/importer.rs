@@ -54,6 +54,41 @@ pub async fn run(daemon: &Daemon, wanted: Vec<ImportSource>) -> Result<ImportSum
     Ok(summary)
 }
 
+/// Takes the install state the source reports for a game whose files the source
+/// manages. Sable-managed installs and installs in progress are left alone.
+fn refresh_install(
+    game: &mut Game,
+    installed: bool,
+    install_dir: Option<camino::Utf8PathBuf>,
+    installed_at: Option<i64>,
+    now: i64,
+) -> bool {
+    let settled = matches!(
+        game.install_state,
+        InstallState::Installed | InstallState::Uninstalled
+    );
+    if game.install_dir_managed || !settled {
+        return false;
+    }
+    let state = if installed {
+        InstallState::Installed
+    } else {
+        InstallState::Uninstalled
+    };
+    let moved = install_dir.is_some() && game.install_dir != install_dir;
+    if game.install_state == state && !moved {
+        return false;
+    }
+    if game.install_state != state {
+        game.installed_at = installed.then(|| installed_at.unwrap_or(now));
+        game.install_state = state;
+    }
+    if install_dir.is_some() {
+        game.install_dir = install_dir;
+    }
+    true
+}
+
 enum Outcome {
     Added(String),
     Updated,
@@ -81,15 +116,21 @@ async fn store(
             imported.playtime_seconds,
             imported.last_played_at,
         );
+        let (installed, install_dir, installed_at) = (
+            imported.installed,
+            imported.install_dir,
+            imported.installed_at,
+        );
         let changed = daemon
             .db
             .write(move |tx| {
                 let Some(mut game) = games::get(tx, id)? else {
                     return Ok(false);
                 };
-                let changed = playtime > game.playtime_seconds || last > game.last_played_at;
+                let mut changed = playtime > game.playtime_seconds || last > game.last_played_at;
                 game.playtime_seconds = game.playtime_seconds.max(playtime);
                 game.last_played_at = game.last_played_at.max(last);
+                changed |= refresh_install(&mut game, installed, install_dir, installed_at, now);
                 if changed {
                     game.updated_at = now;
                     games::update(tx, &game)?;

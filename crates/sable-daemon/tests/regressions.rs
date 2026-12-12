@@ -409,3 +409,57 @@ async fn metadata_refresh_returns_error_when_provider_unreachable() {
     let detail = client.get_game(slug).await.unwrap();
     assert!(detail.metadata.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steam_reimport_refreshes_install_state() {
+    let mut env = Env::new();
+    let root = Utf8PathBuf::from_path_buf(env.root.clone()).unwrap();
+    let steamapps = root.join("home/.local/share/Steam/steamapps");
+    let install_dir = steamapps.join("common/Celeste");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    let manifest = |flags: u32| {
+        std::fs::write(
+            steamapps.join("appmanifest_504230.acf"),
+            format!(
+                "\"AppState\"\n{{\n\t\"appid\"\t\t\"504230\"\n\t\"name\"\t\t\"Celeste\"\n\t\
+                 \"installdir\"\t\t\"Celeste\"\n\t\"StateFlags\"\t\t\"{flags}\"\n}}\n"
+            ),
+        )
+        .unwrap();
+    };
+    env.start_daemon();
+    let client = env.client().await;
+    let import = || async {
+        let Response::Imported(summary) = client
+            .call(Request::Import(vec![sable_ipc::ImportSource::Steam]))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let game = client.get_game("celeste".into()).await.unwrap().game;
+        (summary, game)
+    };
+
+    manifest(4);
+    let (summary, game) = import().await;
+    assert_eq!(summary.added, ["Celeste"]);
+    assert_eq!(game.install_state, sable_core::InstallState::Installed);
+
+    // Uninstalled in Steam: StateFlags no longer has the fully-installed bit.
+    manifest(1);
+    let (summary, game) = import().await;
+    assert_eq!(summary.updated, 1);
+    assert_eq!(game.install_state, sable_core::InstallState::Uninstalled);
+    assert_eq!(game.installed_at, None);
+
+    manifest(4);
+    let (summary, game) = import().await;
+    assert_eq!(summary.updated, 1);
+    assert_eq!(game.install_state, sable_core::InstallState::Installed);
+    assert!(game.installed_at.is_some());
+    assert_eq!(game.install_dir.as_deref(), Some(install_dir.as_path()));
+
+    let (summary, _) = import().await;
+    assert_eq!((summary.updated, summary.unchanged), (0, 1));
+}
